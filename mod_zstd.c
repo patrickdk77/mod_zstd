@@ -112,6 +112,7 @@ static void *create_dir_config(apr_pool_t *p, char *dir) {
     dconf->target_cblock_size = -1;
     dconf->static_mode = -1;
     dconf->dcz = -1;
+    dconf->dcz_offer = -1;
     return dconf;
 }
 
@@ -129,6 +130,8 @@ static void *merge_dir_config(apr_pool_t *p, void *basev, void *addv) {
     dconf->static_mode = add->static_mode >= 0 ? add->static_mode
                                                : base->static_mode;
     dconf->dcz = add->dcz >= 0 ? add->dcz : base->dcz;
+    dconf->dcz_offer = add->dcz_offer >= 0 ? add->dcz_offer
+                                           : base->dcz_offer;
     return dconf;
 }
 
@@ -1224,6 +1227,14 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
         zstd_accept_t ae;
         int zstd_ok;
 
+        dconf = ap_get_module_config(r->per_dir_config, &zstd_module);
+
+        /* The offer goes on every 200 the filter sees, compressed or not. */
+        if (!r->main && r->status == HTTP_OK && conf->dcz_link
+            && dconf->dcz != 0 && dconf->dcz_offer != 0) {
+            apr_table_addn(r->headers_out, "Link", conf->dcz_link);
+        }
+
         /* Only work on main request, not subrequests, that are not
          * a 204 response with no content, and are not tagged with the
          * no-zstd env variable, and are not a partial response to
@@ -1274,7 +1285,6 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
         /* A body shorter than ZstdMinLength is never compressed, so the
          * response does not vary with Accept-Encoding.
          */
-        dconf = ap_get_module_config(r->per_dir_config, &zstd_module);
         if (length >= 0 && length < dconf->min_length) {
             ap_remove_output_filter(f);
             return ap_pass_brigade(f->next, bb);
@@ -1886,6 +1896,11 @@ static int dcz_setup(apr_pool_t *p, server_rec *main_server) {
             if (!conf->dcz_cdict) {
                 return HTTP_INTERNAL_SERVER_ERROR;
             }
+            conf->dcz_link = apr_psprintf(p, "<%s?h=%.16s>; "
+                                          "rel=\"compression-dictionary\"",
+                                          conf->dcz_uri ? conf->dcz_uri
+                                          : ZSTD_DCZ_DEFAULT_URI,
+                                          conf->dcz_dict->hex);
         }
     }
 
@@ -1996,6 +2011,11 @@ static const command_rec cmds[] = {
                  RSRC_CONF | ACCESS_CONF,
                  "Serve the dcz dictionary (at server level) and use it "
                  "(default On); needs ZstdDczDictionary"),
+    AP_INIT_FLAG("ZstdDczOffer", ap_set_flag_slot,
+                 (void *)APR_OFFSETOF(zstd_dir_config_t, dcz_offer),
+                 RSRC_CONF | ACCESS_CONF,
+                 "Offer the dcz dictionary in a Link header where dcz "
+                 "applies (default On)"),
     AP_INIT_TAKE1("ZstdAlterETag", set_etag_mode,
                   NULL, RSRC_CONF,
                   "Set how mod_zstd should modify ETag response headers: "

@@ -89,6 +89,7 @@ typedef struct zstd_server_config_t {
     const ap_directive_t *dcz_directive;
     const char *dcz_uri;
     zstd_dcz_cdict_t *dcz_cdict;
+    const char *dcz_link;
 } zstd_server_config_t;
 
 /* -1 in a field means not set here */
@@ -97,6 +98,7 @@ typedef struct zstd_dir_config_t {
     int target_cblock_size;
     int static_mode;
     int dcz;
+    int dcz_offer;
 } zstd_dir_config_t;
 
 #define ZSTD_Q_UNSET -1
