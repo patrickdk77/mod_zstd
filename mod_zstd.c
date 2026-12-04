@@ -63,6 +63,44 @@ static void *create_server_config(apr_pool_t *p, server_rec *s) {
     return conf;
 }
 
+static void *create_dir_config(apr_pool_t *p, char *dir) {
+
+    zstd_dir_config_t *dconf = apr_pcalloc(p, sizeof(*dconf));
+
+    (void)dir;
+
+    dconf->min_length = -1;
+    return dconf;
+}
+
+static void *merge_dir_config(apr_pool_t *p, void *basev, void *addv) {
+
+    zstd_dir_config_t *base = basev;
+    zstd_dir_config_t *add = addv;
+    zstd_dir_config_t *dconf = apr_pcalloc(p, sizeof(*dconf));
+
+    dconf->min_length = add->min_length >= 0 ? add->min_length
+                                             : base->min_length;
+    return dconf;
+}
+
+static const char *set_min_length(cmd_parms *cmd, void *dconfv,
+                                  const char *arg) {
+
+    zstd_dir_config_t *dconf = dconfv;
+    apr_off_t val;
+    char *end;
+
+    if (apr_strtoff(&val, arg, &end, 10) != APR_SUCCESS || end == arg
+        || *end != '\0' || val < 0) {
+        return apr_psprintf(cmd->pool, "ZstdMinLength must be a number of "
+                            "bytes, 0 or more, not '%s'", arg);
+    }
+
+    dconf->min_length = val;
+    return NULL;
+}
+
 static const char *set_filter_note(cmd_parms *cmd, void *dummy,
                                    const char *arg1, const char *arg2) {
 
@@ -570,6 +608,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
         const char *clen;
         apr_off_t length = -1;
         zstd_accept_t ae;
+        zstd_dir_config_t *dconf;
 
         /* Only work on main request, not subrequests, that are not
          * a 204 response with no content, and are not tagged with the
@@ -607,6 +646,26 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
             }
         }
 
+        /* The body's length, when the handler gave one. */
+        clen = apr_table_get(r->headers_out, "Content-Length");
+        if (clen) {
+            char *end;
+
+            if (apr_strtoff(&length, clen, &end, 10) != APR_SUCCESS
+                || end == clen || *end != '\0' || length < 0) {
+                length = -1;
+            }
+        }
+
+        /* A body shorter than ZstdMinLength is never compressed, so the
+         * response does not vary with Accept-Encoding.
+         */
+        dconf = ap_get_module_config(r->per_dir_config, &zstd_module);
+        if (length >= 0 && length < dconf->min_length) {
+            ap_remove_output_filter(f);
+            return ap_pass_brigade(f->next, bb);
+        }
+
         /* Even if we don't accept this request based on it not having
          * the Accept-Encoding, we need to note that we were looking
          * for this header and downstream proxies should be aware of
@@ -628,17 +687,6 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
         if (ae.zstd <= 0 || ae.br > ae.zstd || ae.gzip > ae.zstd) {
             ap_remove_output_filter(f);
             return ap_pass_brigade(f->next, bb);
-        }
-
-        /* The body's length, when the handler gave one. */
-        clen = apr_table_get(r->headers_out, "Content-Length");
-        if (clen) {
-            char *end;
-
-            if (apr_strtoff(&length, clen, &end, 10) != APR_SUCCESS
-                || end == clen || *end != '\0' || length < 0) {
-                length = -1;
-            }
         }
 
         /* Without a context the response goes out as it is. */
@@ -897,6 +945,10 @@ static const command_rec cmds[] = {
                   NULL, RSRC_CONF,
                   "Compression level between min and max (higher level means "
                   "better compression but slower)"),
+    AP_INIT_TAKE1("ZstdMinLength", set_min_length,
+                  NULL, RSRC_CONF | ACCESS_CONF,
+                  "Responses whose Content-Length is below this number of "
+                  "bytes are not compressed (default 0)"),
     AP_INIT_TAKE1("ZstdAlterETag", set_etag_mode,
                   NULL, RSRC_CONF,
                   "Set how mod_zstd should modify ETag response headers: "
@@ -906,8 +958,8 @@ static const command_rec cmds[] = {
 
 AP_DECLARE_MODULE(zstd) = {
     STANDARD20_MODULE_STUFF,
-    NULL,                      /* create per-directory config structure */
-    NULL,                      /* merge per-directory config structures */
+    create_dir_config,         /* create per-directory config structure */
+    merge_dir_config,          /* merge per-directory config structures */
     create_server_config,      /* create per-server config structure */
     NULL,                      /* merge per-server config structures */
     cmds,                      /* command apr_table_t */
