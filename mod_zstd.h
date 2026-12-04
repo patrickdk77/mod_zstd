@@ -54,8 +54,10 @@ typedef struct zstd_ctx_t {
     char *buffer;
     apr_size_t buffer_size;
     apr_size_t out_pos;
+    apr_off_t length;
     apr_off_t total_in;
     apr_off_t total_out;
     int ended;
     int failed;
+    int broken;
 } zstd_ctx_t;

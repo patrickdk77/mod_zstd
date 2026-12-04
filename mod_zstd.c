@@ -17,6 +17,7 @@
 #include "httpd.h"
 #include "http_core.h"
 #include "http_log.h"
+#include "http_protocol.h"
 #include "apr_strings.h"
 
 #include <zstd.h>
@@ -146,7 +147,8 @@ static apr_status_t cleanup_ctx(void *data) {
 static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
                               apr_bucket_alloc_t *alloc,
                               apr_pool_t *pool,
-                              request_rec* r) {
+                              request_rec* r,
+                              apr_off_t length) {
 
     size_t rvsp;
 
@@ -200,6 +202,23 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
                       ZSTD_getErrorName(rvsp));
     }
 
+    /* With the body's length libzstd sizes the window and tables to fit,
+     * and the frame header carries the length.
+     */
+    ctx->length = length;
+    if (length >= 0) {
+        rvsp = ZSTD_CCtx_setPledgedSrcSize(ctx->cctx,
+                                           (unsigned long long) length);
+        if (ZSTD_isError(rvsp)) {
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r, APLOGNO(30315)
+                          "[CREATE_CTX] ZSTD_CCtx_setPledgedSrcSize(%"
+                          APR_OFF_T_FMT "): %s", length,
+                          ZSTD_getErrorName(rvsp));
+            ZSTD_freeCCtx(ctx->cctx);
+            return NULL;
+        }
+    }
+
     apr_pool_cleanup_register(pool, ctx, cleanup_ctx, apr_pool_cleanup_null);
 
     ctx->bb = apr_brigade_create(pool, alloc);
@@ -223,11 +242,30 @@ static void emit_output(zstd_ctx_t *ctx) {
     }
 }
 
-static void fail_ctx(zstd_ctx_t *ctx, request_rec *r) {
+/* Give up on the response. When compression itself failed, the client must
+ * not take what it got for the whole body: as mod_proxy does for a backend
+ * that broke, an error bucket and EOS end the response, so httpd closes the
+ * connection without the final chunk, and no_cache keeps mod_cache from
+ * storing it.
+ */
+static void fail_ctx(zstd_ctx_t *ctx, ap_filter_t *f) {
+
+    request_rec *r = f->r;
 
     ctx->failed = 1;
     apr_brigade_cleanup(ctx->bb);
     apr_pool_cleanup_run(r->pool, ctx, cleanup_ctx);
+
+    if (ctx->broken) {
+        r->no_cache = 1;
+        APR_BRIGADE_INSERT_TAIL(ctx->bb,
+            ap_bucket_error_create(HTTP_BAD_GATEWAY, NULL, r->pool,
+                                   f->c->bucket_alloc));
+        APR_BRIGADE_INSERT_TAIL(ctx->bb,
+            apr_bucket_eos_create(f->c->bucket_alloc));
+        ap_pass_brigade(f->next, ctx->bb);
+        apr_brigade_cleanup(ctx->bb);
+    }
 }
 
 /* Compress data with the given directive into the output buffer. Each time
@@ -244,6 +282,23 @@ static apr_status_t process_bucket(zstd_ctx_t *ctx,
     apr_status_t rv;
     ZSTD_inBuffer input = { data, len, 0 };
 
+    /* A body that does not match its Content-Length is broken. libzstd
+     * notices only some of these when it runs worker threads.
+     */
+    if (ctx->length >= 0
+        && (ctx->length - ctx->total_in < (apr_off_t) len
+            || (mode == ZSTD_e_end
+                && ctx->length - ctx->total_in != (apr_off_t) len))) {
+        ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, f->r, APLOGNO(30317)
+                      "Response body is %s than its Content-Length of %"
+                      APR_OFF_T_FMT,
+                      mode == ZSTD_e_end
+                      && ctx->length - ctx->total_in > (apr_off_t) len
+                      ? "shorter" : "longer", ctx->length);
+        ctx->broken = 1;
+        return APR_EGENERAL;
+    }
+
     for (;;) {
         ZSTD_outBuffer output = { ctx->buffer, ctx->buffer_size,
                                   ctx->out_pos };
@@ -257,6 +312,7 @@ static apr_status_t process_bucket(zstd_ctx_t *ctx,
             ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, f->r, APLOGNO(30305)
                 "Error while processing bucket: %s",
                 ZSTD_getErrorName(remaining));
+            ctx->broken = 1;
             return APR_EGENERAL;
         }
 
@@ -268,6 +324,7 @@ static apr_status_t process_bucket(zstd_ctx_t *ctx,
             /* libzstd promises progress while there is room for output. */
             ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, f->r, APLOGNO(30311)
                 "ZSTD_compressStream2() made no progress");
+            ctx->broken = 1;
             return APR_EGENERAL;
         }
 
@@ -510,6 +567,8 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
     if (!ctx) {
         const char *encoding;
         const char *token;
+        const char *clen;
+        apr_off_t length = -1;
         zstd_accept_t ae;
 
         /* Only work on main request, not subrequests, that are not
@@ -571,9 +630,21 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
             return ap_pass_brigade(f->next, bb);
         }
 
+        /* The body's length, when the handler gave one. */
+        clen = apr_table_get(r->headers_out, "Content-Length");
+        if (clen) {
+            char *end;
+
+            if (apr_strtoff(&length, clen, &end, 10) != APR_SUCCESS
+                || end == clen || *end != '\0' || length < 0) {
+                length = -1;
+            }
+        }
+
         /* Without a context the response goes out as it is. */
         if (r->status != HTTP_NOT_MODIFIED && !r->header_only) {
-            ctx = create_ctx(conf, f->c->bucket_alloc, r->pool, f->r);
+            ctx = create_ctx(conf, f->c->bucket_alloc, r->pool, f->r,
+                             length);
             if (ctx == NULL) {
                 ap_remove_output_filter(f);
                 return ap_pass_brigade(f->next, bb);
@@ -638,10 +709,12 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
     }
 
     if (ctx->failed) {
-        /* After a failure, and for HEAD, pass only what is not data. */
+        /* After a failure, and for HEAD, pass only what is not data, and
+         * nothing after the EOS that ended a broken response.
+         */
         while ((e = APR_BRIGADE_FIRST(bb)) != APR_BRIGADE_SENTINEL(bb)) {
             APR_BUCKET_REMOVE(e);
-            if (APR_BUCKET_IS_METADATA(e)) {
+            if (APR_BUCKET_IS_METADATA(e) && !ctx->broken) {
                 APR_BRIGADE_INSERT_TAIL(ctx->bb, e);
             } else {
                 apr_bucket_destroy(e);
@@ -660,7 +733,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
             if (!ctx->ended) {
                 rv = process_bucket(ctx, ZSTD_e_end, NULL, 0, f);
                 if (rv != APR_SUCCESS) {
-                    fail_ctx(ctx, r);
+                    fail_ctx(ctx, f);
                     return rv;
                 }
                 ctx->ended = 1;
@@ -704,7 +777,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
             if (!ctx->ended) {
                 rv = process_bucket(ctx, ZSTD_e_flush, NULL, 0, f);
                 if (rv != APR_SUCCESS) {
-                    fail_ctx(ctx, r);
+                    fail_ctx(ctx, f);
                     return rv;
                 }
                 emit_output(ctx);
@@ -716,7 +789,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
             rv = ap_pass_brigade(f->next, ctx->bb);
             apr_brigade_cleanup(ctx->bb);
             if (rv != APR_SUCCESS) {
-                fail_ctx(ctx, r);
+                fail_ctx(ctx, f);
                 return rv;
             }
 
@@ -741,7 +814,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
             if (APR_STATUS_IS_EAGAIN(rv)) {
                 rv = process_bucket(ctx, ZSTD_e_flush, NULL, 0, f);
                 if (rv != APR_SUCCESS) {
-                    fail_ctx(ctx, r);
+                    fail_ctx(ctx, f);
                     return rv;
                 }
                 emit_output(ctx);
@@ -750,13 +823,13 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
                 rv = ap_pass_brigade(f->next, ctx->bb);
                 apr_brigade_cleanup(ctx->bb);
                 if (rv != APR_SUCCESS) {
-                    fail_ctx(ctx, r);
+                    fail_ctx(ctx, f);
                     return rv;
                 }
                 rv = apr_bucket_read(e, &data, &len, APR_BLOCK_READ);
             }
             if (rv != APR_SUCCESS) {
-                fail_ctx(ctx, r);
+                fail_ctx(ctx, f);
                 return rv;
             }
 
@@ -769,7 +842,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
             if (len > 0 || mode == ZSTD_e_end) {
                 rv = process_bucket(ctx, mode, data, len, f);
                 if (rv != APR_SUCCESS) {
-                    fail_ctx(ctx, r);
+                    fail_ctx(ctx, f);
                     return rv;
                 }
                 if (mode == ZSTD_e_end) {
