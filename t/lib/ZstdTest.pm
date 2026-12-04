@@ -404,14 +404,16 @@ sub get {
     return bless \%r, 'ZstdTest::Response';
 }
 
-# Decode a zstd stream with the zstd CLI. Returns the decoded bytes, or
-# undef with $@ set to zstd's message.
+# Decode a zstd stream with the zstd CLI, with zstd's -D DICT when a
+# dictionary file is given. Returns the decoded bytes, or undef with $@ set
+# to zstd's message.
 sub zstd_decode {
-    my ($data) = @_;
+    my ($data, $dict) = @_;
     my $dir = tempdir('dec-XXXXXXXX', DIR => $ENV{ZT_TMP} || File::Spec->tmpdir,
                       CLEANUP => 1);
     write_file("$dir/in.zst", $data);
-    my $rc = system("zstd -d -q -c --no-progress -- '$dir/in.zst' > '$dir/out' 2> '$dir/err'");
+    my $d = defined $dict ? "-D '$dict'" : '';
+    my $rc = system("zstd -d -q -c --no-progress $d -- '$dir/in.zst' > '$dir/out' 2> '$dir/err'");
     if ($rc != 0) {
         $@ = read_file("$dir/err");
         return undef;

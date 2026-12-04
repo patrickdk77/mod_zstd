@@ -19,6 +19,7 @@
 #include "http_log.h"
 #include "http_protocol.h"
 #include "http_request.h"
+#include "apr_base64.h"
 #include "apr_lib.h"
 #include "apr_strings.h"
 #include "util_md5.h"
@@ -209,6 +210,10 @@ static const char *set_static(cmd_parms *cmd, void *dconfv,
 
     return NULL;
 }
+
+static const unsigned char dcz_magic[] = {
+    0x5e, 0x2a, 0x4d, 0x18, 0x20, 0x00, 0x00, 0x00
+};
 
 static zstd_dcz_load_t *dcz_load(apr_pool_t *pconf) {
 
@@ -458,6 +463,8 @@ static const char *set_dcz_dictionary(cmd_parms *cmd, void *dummy,
     dict = apr_pcalloc(cmd->pool, sizeof(*dict));
     dict->file = path;
     memcpy(dict->hash, hash, ZSTD_DCZ_HASH_LEN);
+    memcpy(dict->header, dcz_magic, sizeof(dcz_magic));
+    memcpy(dict->header + sizeof(dcz_magic), hash, ZSTD_DCZ_HASH_LEN);
     ap_bin2hex(hash, ZSTD_DCZ_HASH_LEN, dict->hex);
     dict->etag = apr_psprintf(cmd->pool, "\"%.16s\"", dict->hex);
 
@@ -603,7 +610,8 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
                               apr_bucket_alloc_t *alloc,
                               apr_pool_t *pool,
                               request_rec* r,
-                              apr_off_t length) {
+                              apr_off_t length,
+                              zstd_dcz_cdict_t *dcz) {
 
     size_t rvsp;
 
@@ -649,11 +657,29 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
         }
     }
 
-    rvsp = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_nbWorkers, conf->workers);
+    /* Without its own window a CDict's frame gets level 3's. */
+    if (dcz) {
+        rvsp = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_windowLog,
+                                      dcz->window_log);
+        if (!ZSTD_isError(rvsp)) {
+            rvsp = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_checksumFlag, 1);
+        }
+        if (ZSTD_isError(rvsp)) {
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r, APLOGNO(30331)
+                          "[CREATE_CTX] dcz: %s", ZSTD_getErrorName(rvsp));
+            ZSTD_freeCCtx(ctx->cctx);
+            return NULL;
+        }
+    }
+
+    /* Worker jobs after the first get neither the CDict nor its level. */
+    ctx->workers = dcz ? 0 : conf->workers;
+
+    rvsp = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_nbWorkers, ctx->workers);
     if (ZSTD_isError(rvsp)) {
         ap_log_rerror(APLOG_MARK, APLOG_WARNING, 0, r, APLOGNO(30303)
                       "[CREATE_CTX] ZSTD_c_nbWorkers(%d): %s",
-                      conf->workers,
+                      ctx->workers,
                       ZSTD_getErrorName(rvsp));
     }
 
@@ -691,6 +717,24 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
         }
     }
 
+    if (dcz) {
+        rvsp = 0;
+        if (dcz->attach) {
+            rvsp = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_forceAttachDict,
+                                          ZSTD_dictForceAttach);
+        }
+        if (!ZSTD_isError(rvsp)) {
+            rvsp = ZSTD_CCtx_refCDict(ctx->cctx, dcz->cdict);
+        }
+        if (ZSTD_isError(rvsp)) {
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r, APLOGNO(30333)
+                          "[CREATE_CTX] dcz CDict: %s",
+                          ZSTD_getErrorName(rvsp));
+            ZSTD_freeCCtx(ctx->cctx);
+            return NULL;
+        }
+    }
+
     apr_pool_cleanup_register(pool, ctx, cleanup_ctx, apr_pool_cleanup_null);
 
     ctx->bb = apr_brigade_create(pool, alloc);
@@ -698,6 +742,12 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
     ctx->buffer = apr_palloc(pool, ctx->buffer_size);
     ctx->total_in = 0;
     ctx->total_out = 0;
+
+    if (dcz) {
+        APR_BRIGADE_INSERT_TAIL(ctx->bb, apr_bucket_immortal_create(
+            (const char *) dcz->dict->header, ZSTD_DCZ_HEADER_LEN, alloc));
+        ctx->total_out = ZSTD_DCZ_HEADER_LEN;
+    }
 
     return ctx;
 }
@@ -1002,6 +1052,8 @@ static void parse_accept_encoding_value(const char *p, const char *last,
             coding = &ae->zstd;
         } else if (len == 2 && ap_cstr_casecmpn(name, "br", 2) == 0) {
             coding = &ae->br;
+        } else if (len == 3 && ap_cstr_casecmpn(name, "dcz", 3) == 0) {
+            coding = &ae->dcz;
         } else if ((len == 4 && ap_cstr_casecmpn(name, "gzip", 4) == 0)
                    || (len == 6 && ap_cstr_casecmpn(name, "x-gzip", 6) == 0)) {
             coding = &ae->gzip;
@@ -1025,6 +1077,7 @@ static int parse_accept_encoding(void *rec, const char *key,
 static void parse_accept(request_rec *r, zstd_accept_t *ae) {
 
     ae->zstd = ZSTD_Q_UNSET;
+    ae->dcz = ZSTD_Q_UNSET;
     ae->br = ZSTD_Q_UNSET;
     ae->gzip = ZSTD_Q_UNSET;
     apr_table_do(parse_accept_encoding, ae, r->headers_in,
@@ -1034,15 +1087,116 @@ static void parse_accept(request_rec *r, zstd_accept_t *ae) {
 /* Does the client accept zstd with a q above 0, and no higher q for br or
  * gzip? A tie goes to zstd.
  */
-static int accepts_zstd(request_rec *r) {
+static int accepts_zstd(request_rec *r, zstd_accept_t *ae) {
 
-    zstd_accept_t ae;
-
-    parse_accept(r, &ae);
+    parse_accept(r, ae);
     ap_log_rerror(APLOG_MARK, APLOG_TRACE1, 0, r,
-                  "Accept-Encoding: zstd q=%d br q=%d gzip q=%d",
-                  ae.zstd, ae.br, ae.gzip);
-    return ae.zstd > 0 && ae.br <= ae.zstd && ae.gzip <= ae.zstd;
+                  "Accept-Encoding: zstd q=%d dcz q=%d br q=%d gzip q=%d",
+                  ae->zstd, ae->dcz, ae->br, ae->gzip);
+    return ae->zstd > 0 && ae->br <= ae->zstd && ae->gzip <= ae->zstd;
+}
+
+static int count_field(void *rec, const char *key, const char *value) {
+
+    zstd_field_t *field = rec;
+
+    (void)key;
+
+    /* httpd joins repeated request header lines with commas. */
+    field->n += strchr(value, ',') ? 2 : 1;
+    field->value = value;
+    return 1;
+}
+
+static const char *trim_value(apr_pool_t *p, const char *value) {
+
+    const char *end;
+
+    while (*value == ' ' || *value == '\t') {
+        value++;
+    }
+    for (end = value + strlen(value);
+         end > value && (end[-1] == ' ' || end[-1] == '\t'); end--) {
+    }
+    return apr_pstrmemdup(p, value, end - value);
+}
+
+static int dcz_hash_ok(request_rec *r, zstd_dcz_dict_t *dict) {
+
+    zstd_field_t field = { 0, NULL };
+    unsigned char hash[64];
+    const char *value;
+
+    apr_table_do(count_field, &field, r->headers_in, "Available-Dictionary",
+                 NULL);
+    if (field.n != 1) {
+        return 0;
+    }
+
+    value = trim_value(r->pool, field.value);
+    if (strlen(value) != 46 || value[0] != ':' || value[44] != '='
+        || value[45] != ':') {
+        return 0;
+    }
+
+    /* The decoder stops at the first character outside the alphabet. */
+    return apr_base64_decode_binary(hash, apr_pstrmemdup(r->pool, value + 1,
+                                                         44))
+           == ZSTD_DCZ_HASH_LEN
+           && memcmp(hash, dict->hash, ZSTD_DCZ_HASH_LEN) == 0;
+}
+
+/* RFC 9842 section 9.3.3, with each request field there at most once */
+static int dcz_cors_ok(request_rec *r) {
+
+    zstd_field_t site = { 0, NULL }, mode = { 0, NULL };
+    zstd_field_t origin = { 0, NULL }, allow = { 0, NULL };
+    const char *value;
+
+    apr_table_do(count_field, &site, r->headers_in, "Sec-Fetch-Site", NULL);
+    apr_table_do(count_field, &mode, r->headers_in, "Sec-Fetch-Mode", NULL);
+    apr_table_do(count_field, &origin, r->headers_in, "Origin", NULL);
+    if (site.n > 1 || mode.n > 1 || origin.n > 1) {
+        return 0;
+    }
+
+    if (site.n == 0
+        || strcmp(trim_value(r->pool, site.value), "same-origin") == 0
+        || mode.n == 0) {
+        return 1;
+    }
+
+    value = trim_value(r->pool, mode.value);
+    if (strcmp(value, "navigate") == 0 || strcmp(value, "same-origin") == 0) {
+        return 1;
+    }
+    if (strcmp(value, "cors") != 0 || origin.n == 0) {
+        return 0;
+    }
+
+    apr_table_do(count_field, &allow, r->headers_out,
+                 "Access-Control-Allow-Origin", NULL);
+    apr_table_do(count_field, &allow, r->err_headers_out,
+                 "Access-Control-Allow-Origin", NULL);
+    if (allow.n != 1) {
+        return 0;
+    }
+
+    value = trim_value(r->pool, allow.value);
+    return strcmp(value, "*") == 0
+           || strcmp(value, trim_value(r->pool, origin.value)) == 0;
+}
+
+static zstd_dcz_cdict_t *dcz_cdict_for(request_rec *r,
+                                       zstd_dir_config_t *dconf) {
+
+    zstd_server_config_t *conf =
+        ap_get_module_config(r->server->module_config, &zstd_module);
+
+    if (dconf->dcz == 0 || !conf->dcz_cdict) {
+        return NULL;
+    }
+    return conf->dcz_cdict;
 }
 
 static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
@@ -1063,8 +1217,12 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
         const char *encoding;
         const char *token;
         const char *clen;
+        const char *coding;
         apr_off_t length = -1;
         zstd_dir_config_t *dconf;
+        zstd_dcz_cdict_t *dcz;
+        zstd_accept_t ae;
+        int zstd_ok;
 
         /* Only work on main request, not subrequests, that are not
          * a 204 response with no content, and are not tagged with the
@@ -1128,16 +1286,26 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
          * that.
          */
         apr_table_mergen(r->headers_out, "Vary", "Accept-Encoding");
+        dcz = dcz_cdict_for(r, dconf);
+        if (dcz) {
+            apr_table_mergen(r->headers_out, "Vary", "Available-Dictionary");
+        }
 
-        if (!accepts_zstd(r)) {
+        zstd_ok = accepts_zstd(r, &ae);
+        if (dcz && (ae.dcz <= 0 || ae.dcz < ae.zstd
+                    || !dcz_hash_ok(r, dcz->dict) || !dcz_cors_ok(r))) {
+            dcz = NULL;
+        }
+        if (!dcz && !zstd_ok) {
             ap_remove_output_filter(f);
             return ap_pass_brigade(f->next, bb);
         }
+        coding = dcz ? "dcz" : "zstd";
 
         /* Without a context the response goes out as it is. */
         if (r->status != HTTP_NOT_MODIFIED && !r->header_only) {
             ctx = create_ctx(conf, dconf, f->c->bucket_alloc, r->pool, f->r,
-                             length);
+                             length, dcz);
             if (ctx == NULL) {
                 ap_remove_output_filter(f);
                 return ap_pass_brigade(f->next, bb);
@@ -1149,9 +1317,9 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
          */
         if (!encoding || ap_cstr_casecmp(encoding, "identity") == 0) {
             apr_table_unset(r->err_headers_out, "Content-Encoding");
-            apr_table_setn(r->headers_out, "Content-Encoding", "zstd");
+            apr_table_setn(r->headers_out, "Content-Encoding", coding);
         } else {
-            apr_table_mergen(r->headers_out, "Content-Encoding", "zstd");
+            apr_table_mergen(r->headers_out, "Content-Encoding", coding);
         }
         if (r->content_encoding) {
             r->content_encoding = apr_table_get(r->headers_out,
@@ -1184,7 +1352,8 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
 
                 if (len > 2 && etag[len - 1] == '"') {
                     etag = apr_pstrmemdup(r->pool, etag, len - 1);
-                    etag = apr_pstrcat(r->pool, etag, "-zstd\"", NULL);
+                    etag = apr_pstrcat(r->pool, etag, "-", coding, "\"",
+                                       NULL);
                     apr_table_setn(r->headers_out, "ETag", etag);
                 }
             }
@@ -1264,7 +1433,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
                           "%s [c:%d w:%d] %s:%" APR_OFF_T_FMT
                           " %s:%" APR_OFF_T_FMT " %s:%s",
                           r->the_request,
-                          conf->compression_level, conf->workers,
+                          conf->compression_level, ctx->workers,
                           conf->note_input_name, ctx->total_in,
                           conf->note_output_name, ctx->total_out,
                           conf->note_ratio_name, ratio);
@@ -1357,6 +1526,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
 static int zstd_static_handler(request_rec *r) {
 
     zstd_dir_config_t *dconf;
+    zstd_accept_t ae;
     apr_finfo_t finfo, link;
     apr_file_t *fd;
     apr_status_t rv;
@@ -1425,7 +1595,7 @@ static int zstd_static_handler(request_rec *r) {
     if (dconf->static_mode == STATIC_MODE_ON) {
         /* Error responses for FILE, such as its 404, keep err_headers_out. */
         apr_table_mergen(r->err_headers_out, "Vary", "Accept-Encoding");
-        if (!accepts_zstd(r)) {
+        if (!accepts_zstd(r, &ae)) {
             return DECLINED;
         }
     }
@@ -1587,7 +1757,8 @@ static zstd_dcz_cdict_t *dcz_cdict(apr_pool_t *p, server_rec *s,
 
     zstd_dcz_cdict_t *cd;
     ZSTD_compressionParameters params;
-    int i;
+    apr_size_t reach;
+    int i, def, need, cap;
 
     for (i = 0; i < load->cdicts->nelts; i++) {
         cd = APR_ARRAY_IDX(load->cdicts, i, zstd_dcz_cdict_t *);
@@ -1613,9 +1784,21 @@ static zstd_dcz_cdict_t *dcz_cdict(apr_pool_t *p, server_rec *s,
                           ? params.chainLog : ZSTD_CAP_CHAIN_LOG;
     }
 
+    def = ZSTD_getCParams(level, 0, 0).windowLog;
+    for (need = 0; ((apr_size_t) 1 << need) < dict->size; need++) {
+    }
+    /* RFC 9842 section 5: up to 1.25 times the dictionary, at least 8 MiB */
+    reach = dict->size + dict->size / 4;
+    for (cap = 0; reach >> (cap + 1); cap++) {
+    }
+    cap = cap < ZSTD_CAP_WINDOW_LOG ? ZSTD_CAP_WINDOW_LOG : cap;
+    cap = cap < ZSTD_DCZ_WINDOW_LOG_MAX ? cap : ZSTD_DCZ_WINDOW_LOG_MAX;
+
     cd = apr_pcalloc(p, sizeof(*cd));
     cd->dict = dict;
     cd->level = level;
+    cd->window_log = need > def ? need : def;
+    cd->window_log = cd->window_log < cap ? cd->window_log : cap;
     cd->cdict = ZSTD_createCDict_advanced(dict->data, dict->size,
                                           ZSTD_dlm_byRef, ZSTD_dct_rawContent,
                                           params, ZSTD_defaultCMem);
@@ -1627,6 +1810,9 @@ static zstd_dcz_cdict_t *dcz_cdict(apr_pool_t *p, server_rec *s,
     }
     apr_pool_cleanup_register(p, cd->cdict, dcz_free_cdict,
                               apr_pool_cleanup_null);
+
+    /* With a known length libzstd may copy the CDict into each CCtx. */
+    cd->attach = ZSTD_sizeof_CDict(cd->cdict) > ZSTD_DCZ_CDICT_COPY_MAX;
 
     APR_ARRAY_PUSH(load->cdicts, zstd_dcz_cdict_t *) = cd;
     return cd;

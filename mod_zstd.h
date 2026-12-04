@@ -26,8 +26,11 @@
 #define ZSTD_CAP_CHAIN_LOG 24
 
 #define ZSTD_DCZ_HASH_LEN 32
+#define ZSTD_DCZ_HEADER_LEN 40
 #define ZSTD_DCZ_MAX_SIZE (100 * 1024 * 1024)
 #define ZSTD_DCZ_TABLE_LOG_MIN 18
+#define ZSTD_DCZ_WINDOW_LOG_MAX 27
+#define ZSTD_DCZ_CDICT_COPY_MAX (1152 * 1024)
 #define ZSTD_DCZ_ZST_LEVEL 12
 #define ZSTD_DCZ_DEFAULT_URI "/zstd-dcz-dictionary"
 
@@ -56,12 +59,15 @@ typedef struct zstd_dcz_dict_t {
     apr_size_t br_size;
     const char *br_etag;
     unsigned char hash[ZSTD_DCZ_HASH_LEN];
+    unsigned char header[ZSTD_DCZ_HEADER_LEN];
     char hex[2 * ZSTD_DCZ_HASH_LEN + 1];
 } zstd_dcz_dict_t;
 
 typedef struct zstd_dcz_cdict_t {
     zstd_dcz_dict_t *dict;
     int level;
+    int window_log;
+    int attach;
     ZSTD_CDict *cdict;
 } zstd_dcz_cdict_t;
 
@@ -95,15 +101,22 @@ typedef struct zstd_dir_config_t {
 
 #define ZSTD_Q_UNSET -1
 
+typedef struct zstd_field_t {
+    int n;
+    const char *value;
+} zstd_field_t;
+
 /* q values from Accept-Encoding, in thousandths */
 typedef struct zstd_accept_t {
     int zstd;
+    int dcz;
     int br;
     int gzip;
 } zstd_accept_t;
 
 typedef struct zstd_ctx_t {
     ZSTD_CCtx *cctx;
+    int workers;
     apr_bucket_brigade *bb;
     char *buffer;
     apr_size_t buffer_size;
