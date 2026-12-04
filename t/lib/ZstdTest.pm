@@ -154,6 +154,7 @@ sub _setup {
     for my $f (keys %$scripts) {
         write_file("$root/htdocs/$f", "#!$^X\n" . $scripts->{$f}, 0755);
     }
+    $opt{prepare}->($root) if $opt{prepare};
     return $self;
 }
 
@@ -177,7 +178,8 @@ sub _spawn {
 # Options: conf (more config; __ROOT__ and __PORT__ are replaced), files
 # and scripts (path => content under the document root; scripts get a
 # Perl #! line and run as CGI), modules (more shared modules to load),
-# loglevel, env (environment for httpd), h2c (serve h2c as ZT_H2C does).
+# loglevel, env (environment for httpd), h2c (serve h2c as ZT_H2C does),
+# prepare (code called with the server root before httpd starts).
 sub start_httpd {
     my (%opt) = @_;
     my $self = _setup(%opt);
