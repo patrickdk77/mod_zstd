@@ -43,6 +43,8 @@ typedef struct zstd_server_config_t {
     const char *note_ratio_name;
     const char *note_input_name;
     const char *note_output_name;
+    unsigned int compression_level_set:1;
+    unsigned int etag_mode_set:1;
 } zstd_server_config_t;
 
 /* -1 in a field means not set here */

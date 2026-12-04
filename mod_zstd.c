@@ -64,6 +64,31 @@ static void *create_server_config(apr_pool_t *p, server_rec *s) {
     return conf;
 }
 
+static void *merge_server_config(apr_pool_t *p, void *basev, void *addv) {
+
+    zstd_server_config_t *base = basev;
+    zstd_server_config_t *conf = apr_pmemdup(p, addv, sizeof(*conf));
+
+    if (!conf->compression_level_set) {
+        conf->compression_level = base->compression_level;
+        conf->compression_level_set = base->compression_level_set;
+    }
+    if (!conf->etag_mode_set) {
+        conf->etag_mode = base->etag_mode;
+        conf->etag_mode_set = base->etag_mode_set;
+    }
+    if (!conf->note_ratio_name) {
+        conf->note_ratio_name = base->note_ratio_name;
+    }
+    if (!conf->note_input_name) {
+        conf->note_input_name = base->note_input_name;
+    }
+    if (!conf->note_output_name) {
+        conf->note_output_name = base->note_output_name;
+    }
+    return conf;
+}
+
 static void *create_dir_config(apr_pool_t *p, char *dir) {
 
     zstd_dir_config_t *dconf = apr_pcalloc(p, sizeof(*dconf));
@@ -221,6 +246,7 @@ static const char *set_compression_level(cmd_parms *cmd, void *dummy,
     }
 
     conf->compression_level = (int) val;
+    conf->compression_level_set = 1;
     return NULL;
 }
 
@@ -242,6 +268,7 @@ static const char *set_etag_mode(cmd_parms *cmd, void *dummy,
         return "ZstdAlterETag accepts only 'AddSuffix', 'NoChange' and 'Remove'";
     }
 
+    conf->etag_mode_set = 1;
     return NULL;
 }
 
@@ -1180,7 +1207,7 @@ AP_DECLARE_MODULE(zstd) = {
     create_dir_config,         /* create per-directory config structure */
     merge_dir_config,          /* merge per-directory config structures */
     create_server_config,      /* create per-server config structure */
-    NULL,                      /* merge per-server config structures */
+    merge_server_config,       /* merge per-server config structures */
     cmds,                      /* command apr_table_t */
     register_hooks,            /* register hooks */
 #if defined(AP_MODULE_FLAG_NONE)
