@@ -18,6 +18,13 @@
 
 #define ZSTD_DEFAULT_COMPRESSION_LEVEL 15
 
+/* Level 19's window, hash and chain logs, the most any level up to 19
+ * uses. Levels above 19 are held to them.
+ */
+#define ZSTD_CAP_WINDOW_LOG 23
+#define ZSTD_CAP_HASH_LOG 22
+#define ZSTD_CAP_CHAIN_LOG 24
+
 typedef enum {
     ETAG_MODE_ADDSUFFIX = 0,
     ETAG_MODE_NOCHANGE = 1,

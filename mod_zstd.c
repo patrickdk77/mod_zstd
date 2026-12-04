@@ -167,6 +167,31 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
                       ZSTD_getErrorName(rvsp));
     }
 
+    /* Levels above 19 keep their search but get level 19's window and
+     * tables: browsers refuse windows above 8 MiB, and the larger tables
+     * cost up to 874 MB per response at level 22.
+     */
+    if (conf->compression_level > 19) {
+        rvsp = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_windowLog,
+                                      ZSTD_CAP_WINDOW_LOG);
+        if (!ZSTD_isError(rvsp)) {
+            rvsp = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_hashLog,
+                                          ZSTD_CAP_HASH_LOG);
+        }
+        if (!ZSTD_isError(rvsp)) {
+            rvsp = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_chainLog,
+                                          ZSTD_CAP_CHAIN_LOG);
+        }
+        if (ZSTD_isError(rvsp)) {
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r, APLOGNO(30313)
+                          "[CREATE_CTX] capping level %d: %s",
+                          conf->compression_level,
+                          ZSTD_getErrorName(rvsp));
+            ZSTD_freeCCtx(ctx->cctx);
+            return NULL;
+        }
+    }
+
     rvsp = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_nbWorkers, conf->workers);
     if (ZSTD_isError(rvsp)) {
         ap_log_rerror(APLOG_MARK, APLOG_WARNING, 0, r, APLOGNO(30303)
