@@ -316,6 +316,28 @@ sub error_log_until {
     return $log;
 }
 
+# Restart the server with signal USR1 (graceful) or HUP, after writing its
+# config again from the conf option when there is one. Returns what the
+# error log gained, once httpd logs that it resumed or after the timeout
+# option (default 60 seconds).
+sub restart {
+    my ($self, $signal, %opt) = @_;
+    if (defined $opt{conf}) {
+        $self->{conf} = $opt{conf};
+        write_file("$self->{root}/conf/httpd.conf", $self->_conf($self->{port}));
+    }
+    my $before = length($self->error_log);
+    kill($signal, $self->{pid});
+    my $deadline = time + ($opt{timeout} || 60);
+    my $log;
+    while (1) {
+        $log = substr($self->error_log, $before);
+        last if $log =~ /resuming normal operations/ || time > $deadline;
+        sleep(0.05);
+    }
+    return $log;
+}
+
 # The access log lines, waiting until at least $n are there.
 sub access_log {
     my ($self, $n) = @_;

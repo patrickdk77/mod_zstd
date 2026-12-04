@@ -46,8 +46,27 @@ typedef enum {
     STATIC_MODE_ALWAYS = 2
 } static_mode_e;
 
+/* What tells a file from its next version; type APR_NOFILE when absent */
+typedef struct zstd_dcz_ident_t {
+    apr_filetype_e type;
+    apr_dev_t device;
+    apr_ino_t inode;
+    apr_off_t size;
+    apr_time_t mtime;
+    apr_time_t ctime;
+} zstd_dcz_ident_t;
+
+typedef struct zstd_dcz_cdict_t zstd_dcz_cdict_t;
+
 /* The hash comes from the file name, not from the bytes. */
 typedef struct zstd_dcz_dict_t {
+    struct zstd_dcz_dict_t *next;
+    apr_pool_t *pool;
+    zstd_dcz_ident_t ident;
+    zstd_dcz_ident_t br_ident;
+    int used;
+    int built;
+    zstd_dcz_cdict_t *cdicts;
     const char *file;
     const char *data;
     apr_size_t size;
@@ -63,18 +82,30 @@ typedef struct zstd_dcz_dict_t {
     char hex[2 * ZSTD_DCZ_HASH_LEN + 1];
 } zstd_dcz_dict_t;
 
-typedef struct zstd_dcz_cdict_t {
+struct zstd_dcz_cdict_t {
+    zstd_dcz_cdict_t *next;
     zstd_dcz_dict_t *dict;
     int level;
     int window_log;
     int attach;
+    int used;
+    int built;
     ZSTD_CDict *cdict;
-} zstd_dcz_cdict_t;
+};
 
-/* What one configuration load has read and built */
+/* Raise when a kept structure or the way its contents are made changes. */
+#define ZSTD_DCZ_KEEP_LAYOUT 1
+
+/* Outlives pconf and the module; nothing in it may point into the module */
+typedef struct zstd_dcz_keep_t {
+    apr_pool_t *pool;
+    unsigned version;
+    zstd_dcz_dict_t *dicts;
+} zstd_dcz_keep_t;
+
+/* The files one configuration load uses */
 typedef struct zstd_dcz_load_t {
     apr_array_header_t *dicts;
-    apr_array_header_t *cdicts;
 } zstd_dcz_load_t;
 
 typedef struct zstd_server_config_t {
