@@ -402,9 +402,26 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
         }
 
         if (APR_BUCKET_IS_EOS(e)) {
+            const char *ratio = "-";
+
+            if (ctx->failed) {
+                /* No notes: the counts describe a broken response. */
+                APR_BUCKET_REMOVE(e);
+                APR_BRIGADE_INSERT_TAIL(ctx->bb, e);
+                rv = ap_pass_brigade(f->next, ctx->bb);
+                apr_brigade_cleanup(ctx->bb);
+                apr_pool_cleanup_run(r->pool, ctx, cleanup_ctx);
+                return rv;
+            }
+
             rv = process_bucket(ctx, ZSTD_e_end, NULL, 0, f);
             if (rv != APR_SUCCESS) {
+                ctx->failed = 1;
                 return rv;
+            }
+            if (ctx->total_in > 0) {
+                ratio = apr_off_t_toa(r->pool,
+                                      ctx->total_out * 100 / ctx->total_in);
             }
             /* Leave notes for logging. */
             if (conf->note_input_name) {
@@ -416,14 +433,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
                                apr_off_t_toa(r->pool, ctx->total_out));
             }
             if (conf->note_ratio_name) {
-                if (ctx->total_in > 0) {
-                    int ratio = (int) (ctx->total_out * 100 / ctx->total_in);
-
-                    apr_table_setn(r->notes, conf->note_ratio_name,
-                                   apr_itoa(r->pool, ratio));
-                } else {
-                    apr_table_setn(r->notes, conf->note_ratio_name, "-");
-                }
+                apr_table_setn(r->notes, conf->note_ratio_name, ratio);
             }
 
             APR_BUCKET_REMOVE(e);
@@ -434,19 +444,19 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
             apr_pool_cleanup_run(r->pool, ctx, cleanup_ctx);
             ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
                           "%s [c:%d w:%d] %s:%" APR_OFF_T_FMT
-                          " %s:%" APR_OFF_T_FMT " %s:%d",
+                          " %s:%" APR_OFF_T_FMT " %s:%s",
                           r->the_request,
                           conf->compression_level, conf->workers,
                           conf->note_input_name, ctx->total_in,
                           conf->note_output_name, ctx->total_out,
-                          conf->note_ratio_name, 
-                          (int) (ctx->total_out * 100 / ctx->total_in));
+                          conf->note_ratio_name, ratio);
             return rv;
 
         } else if (APR_BUCKET_IS_FLUSH(e)) {
             /* TODO Check - seems useless as last chunk was already flushed */
             rv = process_bucket(ctx, ZSTD_e_flush, NULL, 0, f);
             if (rv != APR_SUCCESS) {
+                ctx->failed = 1;
                 return rv;
             }
 
@@ -456,6 +466,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
             rv = ap_pass_brigade(f->next, ctx->bb);
             apr_brigade_cleanup(ctx->bb);
             if (rv != APR_SUCCESS) {
+                ctx->failed = 1;
                 return rv;
             }
 
@@ -470,17 +481,20 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
             // https://apr.apache.org/docs/apr/2.0/group___a_p_r___util___bucket___brigades.html#gae44ae938c6c60e148430fdb098dcf28f
             rv = apr_bucket_read(e, &data, &len, APR_BLOCK_READ);
             if (rv != APR_SUCCESS) {
+                ctx->failed = 1;
                 return rv;
             }
 
             rv = process_bucket(ctx, ZSTD_e_flush, data, len, f);
             if (rv != APR_SUCCESS) {
+                ctx->failed = 1;
                 return rv;
             }
 
             rv = ap_pass_brigade(f->next, ctx->bb);
             apr_brigade_cleanup(ctx->bb);
             if (rv != APR_SUCCESS) {
+                ctx->failed = 1;
                 return rv;
             }
 

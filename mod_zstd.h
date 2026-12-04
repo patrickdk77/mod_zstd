@@ -37,4 +37,5 @@ typedef struct zstd_ctx_t {
     apr_bucket_brigade *bb;
     apr_off_t total_in;
     apr_off_t total_out;
+    int failed;
 } zstd_ctx_t;
