@@ -94,21 +94,24 @@ static const char *set_compression_level(cmd_parms *cmd, void *dummy,
 
     zstd_server_config_t *conf =
         ap_get_module_config(cmd->server->module_config, &zstd_module);
-
-    int val = atoi(arg);
+    apr_off_t val;
+    char *end;
 
     (void)dummy;
 
-    if (val < ZSTD_minCLevel() || val > ZSTD_maxCLevel()) {
+    if (apr_strtoff(&val, arg, &end, 10) != APR_SUCCESS || end == arg
+        || *end != '\0' || val < ZSTD_minCLevel() || val > ZSTD_maxCLevel()) {
         return apr_psprintf(
             cmd->pool, 
-            "ZstdCompressionLevel must be between %d and %d",
+            "ZstdCompressionLevel must be an integer between %d and %d, "
+            "not '%s'",
             ZSTD_minCLevel(), 
-            ZSTD_maxCLevel()
+            ZSTD_maxCLevel(),
+            arg
         );
     }
 
-    conf->compression_level = val;
+    conf->compression_level = (int) val;
     return NULL;
 }
 
