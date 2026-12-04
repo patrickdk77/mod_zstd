@@ -19,8 +19,11 @@
 #include "http_log.h"
 #include "http_protocol.h"
 #include "http_request.h"
+#include "apr_lib.h"
 #include "apr_strings.h"
+#include "util_md5.h"
 
+#define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #include "mod_zstd.h"
 
@@ -28,6 +31,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <errno.h>
+#include <stdlib.h>
 #include <unistd.h>
 #endif
 
@@ -86,6 +91,13 @@ static void *merge_server_config(apr_pool_t *p, void *basev, void *addv) {
     if (!conf->note_output_name) {
         conf->note_output_name = base->note_output_name;
     }
+    if (!conf->dcz_dict) {
+        conf->dcz_dict = base->dcz_dict;
+        conf->dcz_directive = base->dcz_directive;
+    }
+    if (!conf->dcz_uri) {
+        conf->dcz_uri = base->dcz_uri;
+    }
     return conf;
 }
 
@@ -98,6 +110,7 @@ static void *create_dir_config(apr_pool_t *p, char *dir) {
     dconf->min_length = -1;
     dconf->target_cblock_size = -1;
     dconf->static_mode = -1;
+    dconf->dcz = -1;
     return dconf;
 }
 
@@ -114,6 +127,7 @@ static void *merge_dir_config(apr_pool_t *p, void *basev, void *addv) {
                                 : base->target_cblock_size;
     dconf->static_mode = add->static_mode >= 0 ? add->static_mode
                                                : base->static_mode;
+    dconf->dcz = add->dcz >= 0 ? add->dcz : base->dcz;
     return dconf;
 }
 
@@ -194,6 +208,307 @@ static const char *set_static(cmd_parms *cmd, void *dconfv,
     }
 
     return NULL;
+}
+
+static zstd_dcz_load_t *dcz_load(apr_pool_t *pconf) {
+
+    void *data;
+    zstd_dcz_load_t *load;
+
+    apr_pool_userdata_get(&data, "mod_zstd_dcz", pconf);
+    if (data) {
+        return data;
+    }
+
+    load = apr_palloc(pconf, sizeof(*load));
+    load->dicts = apr_array_make(pconf, 2, sizeof(zstd_dcz_dict_t *));
+    load->cdicts = apr_array_make(pconf, 2, sizeof(zstd_dcz_cdict_t *));
+    apr_pool_userdata_setn(load, "mod_zstd_dcz", NULL, pconf);
+    return load;
+}
+
+static int is_hex(char c) {
+
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+           || (c >= 'A' && c <= 'F');
+}
+
+static int hex_value(char c) {
+
+    return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10;
+}
+
+static int dcz_name_hash(const char *path, unsigned char *hash) {
+
+    const char *p, *start, *run = NULL;
+    int i, n = 0;
+
+    start = strrchr(path, '/');
+    p = start ? start + 1 : path;
+
+    while (*p) {
+        if (!is_hex(*p)) {
+            p++;
+            continue;
+        }
+        start = p;
+        while (is_hex(*p)) {
+            p++;
+        }
+        if (p - start == 2 * ZSTD_DCZ_HASH_LEN) {
+            run = start;
+            n++;
+        }
+    }
+
+    if (n == 1) {
+        for (i = 0; i < ZSTD_DCZ_HASH_LEN; i++) {
+            hash[i] = (unsigned char) (hex_value(run[2 * i]) << 4
+                                       | hex_value(run[2 * i + 1]));
+        }
+    }
+    return n;
+}
+
+static const char *dcz_open(apr_pool_t *p, const char *path, int optional,
+                            apr_file_t **fd, apr_size_t *size) {
+
+    apr_finfo_t finfo;
+    apr_status_t rv;
+    const char *err;
+
+    *fd = NULL;
+    *size = 0;
+
+    /* Opening a FIFO without O_NONBLOCK waits for a writer. */
+    rv = apr_file_open(fd, path,
+                       APR_FOPEN_READ | APR_FOPEN_BINARY | APR_FOPEN_NONBLOCK,
+                       APR_FPROT_OS_DEFAULT, p);
+    if (rv == APR_ENOTIMPL) {
+        rv = apr_file_open(fd, path, APR_FOPEN_READ | APR_FOPEN_BINARY,
+                           APR_FPROT_OS_DEFAULT, p);
+    }
+    if (rv != APR_SUCCESS) {
+        if (optional && APR_STATUS_IS_ENOENT(rv)) {
+            return NULL;
+        }
+        return apr_psprintf(p, "ZstdDczDictionary: cannot open '%s': %pm",
+                            path, &rv);
+    }
+
+    rv = apr_file_info_get(&finfo, APR_FINFO_TYPE | APR_FINFO_SIZE, *fd);
+    if (rv != APR_SUCCESS
+        && (rv != APR_INCOMPLETE
+            || (finfo.valid & (APR_FINFO_TYPE | APR_FINFO_SIZE))
+               != (APR_FINFO_TYPE | APR_FINFO_SIZE))) {
+        err = apr_psprintf(p, "ZstdDczDictionary: cannot stat '%s': %pm",
+                           path, &rv);
+    } else if (finfo.filetype != APR_REG) {
+        err = apr_psprintf(p, "ZstdDczDictionary '%s' is not a regular "
+                           "file", path);
+    } else if (finfo.size == 0) {
+        err = apr_psprintf(p, "ZstdDczDictionary '%s' is empty", path);
+    } else if (finfo.size > ZSTD_DCZ_MAX_SIZE) {
+        err = apr_psprintf(p, "ZstdDczDictionary '%s' is larger than %d "
+                           "bytes", path, ZSTD_DCZ_MAX_SIZE);
+    } else {
+        *size = (apr_size_t) finfo.size;
+        return NULL;
+    }
+
+    apr_file_close(*fd);
+    *fd = NULL;
+    return err;
+}
+
+static const char *dcz_check(apr_pool_t *p, const char *path,
+                             int optional) {
+
+    apr_file_t *fd;
+    apr_size_t size;
+    const char *err = dcz_open(p, path, optional, &fd, &size);
+
+    if (fd) {
+        apr_file_close(fd);
+    }
+    return err;
+}
+
+static const char *dcz_read(apr_pool_t *p, apr_pool_t *ptemp,
+                            const char *path, int optional,
+                            const char **data, apr_size_t *size) {
+
+    apr_file_t *fd;
+    apr_status_t rv;
+    apr_size_t got, n;
+    char *buf;
+    const char *err;
+
+    *data = NULL;
+
+    err = dcz_open(ptemp, path, optional, &fd, size);
+    if (err || !fd) {
+        return err;
+    }
+
+    buf = apr_palloc(p, *size);
+    for (got = 0; got < *size; got += n) {
+        n = *size - got;
+        rv = apr_file_read(fd, buf + got, &n);
+        if (APR_STATUS_IS_EOF(rv)) {
+            err = apr_psprintf(ptemp, "ZstdDczDictionary '%s' ended after %"
+                               APR_SIZE_T_FMT " of %" APR_SIZE_T_FMT
+                               " bytes", path, got, *size);
+            break;
+        }
+        if (rv != APR_SUCCESS) {
+            err = apr_psprintf(ptemp, "ZstdDczDictionary: cannot read '%s': "
+                               "%pm", path, &rv);
+            break;
+        }
+    }
+    apr_file_close(fd);
+
+    if (err) {
+        *size = 0;
+        return err;
+    }
+    *data = buf;
+    return NULL;
+}
+
+static const char *set_dcz_dictionary(cmd_parms *cmd, void *dummy,
+                                      const char *arg) {
+
+    zstd_server_config_t *conf =
+        ap_get_module_config(cmd->server->module_config, &zstd_module);
+    zstd_dcz_load_t *load;
+    zstd_dcz_dict_t *dict;
+    unsigned char hash[ZSTD_DCZ_HASH_LEN];
+    const char *path, *err;
+    int i, n;
+
+    (void)dummy;
+
+    if (conf->dcz_dict) {
+        return "ZstdDczDictionary can be set only once for a server";
+    }
+
+    path = ap_server_root_relative(cmd->pool, arg);
+    if (!path) {
+        return apr_psprintf(cmd->pool, "ZstdDczDictionary: invalid path '%s'",
+                            arg);
+    }
+
+    n = dcz_name_hash(path, hash);
+    if (n > 1) {
+        return apr_psprintf(cmd->pool, "ZstdDczDictionary '%s' has more than "
+                            "one run of 64 hex digits in its name, it must "
+                            "have exactly one, the SHA-256 of the file",
+                            path);
+    }
+    if (n == 0) {
+#ifdef _WIN32
+        return apr_psprintf(cmd->pool, "ZstdDczDictionary '%s' must have "
+                            "exactly one run of 64 hex digits in its name, "
+                            "the SHA-256 of the file", path);
+#else
+        /* Name and bytes must come from one file, the symlink's target. */
+        char *real = realpath(path, NULL);
+        const char *resolved;
+
+        if (!real) {
+            apr_status_t rv = APR_FROM_OS_ERROR(errno);
+
+            return apr_psprintf(cmd->pool, "ZstdDczDictionary: cannot "
+                                "resolve '%s': %pm", path, &rv);
+        }
+        resolved = apr_pstrdup(cmd->pool, real);
+        free(real);
+
+        if (dcz_name_hash(resolved, hash) != 1) {
+            return apr_psprintf(cmd->pool, "ZstdDczDictionary '%s' resolves "
+                                "to '%s', whose name must have exactly one "
+                                "run of 64 hex digits, the SHA-256 of the "
+                                "file", path, resolved);
+        }
+        path = resolved;
+#endif
+    }
+
+    load = dcz_load(cmd->pool);
+    for (i = 0; i < load->dicts->nelts; i++) {
+        dict = APR_ARRAY_IDX(load->dicts, i, zstd_dcz_dict_t *);
+        if (strcmp(dict->file, path) == 0) {
+            conf->dcz_dict = dict;
+            conf->dcz_directive = cmd->directive;
+            return NULL;
+        }
+    }
+
+    err = dcz_check(cmd->temp_pool, path, 0);
+    if (err) {
+        return err;
+    }
+
+    dict = apr_pcalloc(cmd->pool, sizeof(*dict));
+    dict->file = path;
+    memcpy(dict->hash, hash, ZSTD_DCZ_HASH_LEN);
+    ap_bin2hex(hash, ZSTD_DCZ_HASH_LEN, dict->hex);
+    dict->etag = apr_psprintf(cmd->pool, "\"%.16s\"", dict->hex);
+
+    APR_ARRAY_PUSH(load->dicts, zstd_dcz_dict_t *) = dict;
+    conf->dcz_dict = dict;
+    conf->dcz_directive = cmd->directive;
+    return NULL;
+}
+
+/* The URI is compared with the request path as the client sent it. */
+static const char *set_dcz_uri(cmd_parms *cmd, void *dummy, const char *arg) {
+
+    zstd_server_config_t *conf =
+        ap_get_module_config(cmd->server->module_config, &zstd_module);
+    const char *p, *q;
+
+    (void)dummy;
+
+    if (arg[0] != '/') {
+        return "ZstdDczDictionaryURI must start with '/'";
+    }
+    if (arg[1] == '\0') {
+        return "ZstdDczDictionaryURI must not be '/'";
+    }
+
+    for (p = arg; *p; p++) {
+        if (!apr_isalnum(*p) && !strchr("/-._~!$&'()*+,;=:@", *p)) {
+            return "ZstdDczDictionaryURI has a character that a URI path "
+                   "cannot carry unencoded";
+        }
+    }
+
+    for (p = arg; *p; p = q) {
+        for (q = p + 1; *q && *q != '/'; q++) {
+        }
+        if ((q - p == 1 && *q)
+            || (q - p == 2 && p[1] == '.')
+            || (q - p == 3 && p[1] == '.' && p[2] == '.')) {
+            return "ZstdDczDictionaryURI must be a normalized path without "
+                   "'//', '/./', '/../' or a trailing '/.' or '/..'";
+        }
+    }
+
+    conf->dcz_uri = arg;
+    return NULL;
+}
+
+static int dcz_serves(server_rec *s) {
+
+    zstd_server_config_t *conf =
+        ap_get_module_config(s->module_config, &zstd_module);
+    zstd_dir_config_t *dconf =
+        ap_get_module_config(s->lookup_defaults, &zstd_module);
+
+    return conf->dcz_dict != NULL && dconf->dcz != 0;
 }
 
 static const char *set_filter_note(cmd_parms *cmd, void *dummy,
@@ -703,6 +1018,15 @@ static int parse_accept_encoding(void *rec, const char *key,
     return 1;
 }
 
+static void parse_accept(request_rec *r, zstd_accept_t *ae) {
+
+    ae->zstd = ZSTD_Q_UNSET;
+    ae->br = ZSTD_Q_UNSET;
+    ae->gzip = ZSTD_Q_UNSET;
+    apr_table_do(parse_accept_encoding, ae, r->headers_in,
+                 "Accept-Encoding", NULL);
+}
+
 /* Does the client accept zstd with a q above 0, and no higher q for br or
  * gzip? A tie goes to zstd.
  */
@@ -710,11 +1034,7 @@ static int accepts_zstd(request_rec *r) {
 
     zstd_accept_t ae;
 
-    ae.zstd = ZSTD_Q_UNSET;
-    ae.br = ZSTD_Q_UNSET;
-    ae.gzip = ZSTD_Q_UNSET;
-    apr_table_do(parse_accept_encoding, &ae, r->headers_in,
-                 "Accept-Encoding", NULL);
+    parse_accept(r, &ae);
     ap_log_rerror(APLOG_MARK, APLOG_TRACE1, 0, r,
                   "Accept-Encoding: zstd q=%d br q=%d gzip q=%d",
                   ae.zstd, ae.br, ae.gzip);
@@ -1114,6 +1434,69 @@ static int zstd_static_handler(request_rec *r) {
     return DECLINED;
 }
 
+/* Before URI translation, so access checks and other handlers never run. */
+static int zstd_dcz_handler(request_rec *r, int lookup) {
+
+    zstd_server_config_t *conf;
+    zstd_dcz_dict_t *dict;
+    zstd_accept_t ae;
+    apr_bucket_brigade *bb;
+    const char *data, *etag, *uri;
+    apr_size_t size;
+    int rv;
+
+    (void)lookup;
+
+    conf = ap_get_module_config(r->server->module_config, &zstd_module);
+    uri = conf->dcz_uri ? conf->dcz_uri : ZSTD_DCZ_DEFAULT_URI;
+    if (r->main || r->prev || !conf->dcz_cdict || !r->uri
+        || strcmp(r->uri, uri) != 0 || r->method_number == M_TRACE) {
+        return DECLINED;
+    }
+    dict = conf->dcz_dict;
+
+    if (r->method_number != M_GET) {
+        ap_allow_methods(r, REPLACE_ALLOW, "GET", NULL);
+        return HTTP_METHOD_NOT_ALLOWED;
+    }
+
+    rv = ap_discard_request_body(r);
+    if (rv != OK) {
+        return rv;
+    }
+
+    parse_accept(r, &ae);
+    if (ae.zstd > 0) {
+        data = dict->zst;
+        size = dict->zst_size;
+        etag = dict->zst_etag;
+        r->content_encoding = "zstd";
+    } else {
+        data = dict->data;
+        size = dict->size;
+        etag = dict->etag;
+    }
+
+    ap_set_content_type(r, "application/octet-stream");
+    ap_set_content_length(r, size);
+    apr_table_setn(r->headers_out, "ETag", etag);
+    apr_table_mergen(r->headers_out, "Vary", "Accept-Encoding");
+    apr_table_setn(r->headers_out, "Use-As-Dictionary", "match=\"/*\"");
+    apr_table_setn(r->headers_out, "Cache-Control",
+                   "public, max-age=31536000");
+
+    rv = ap_meets_conditions(r);
+    if (rv != OK) {
+        return rv;
+    }
+
+    bb = apr_brigade_create(r->pool, r->connection->bucket_alloc);
+    APR_BRIGADE_INSERT_TAIL(bb, apr_bucket_immortal_create(data, size,
+                                                           bb->bucket_alloc));
+    APR_BRIGADE_INSERT_TAIL(bb, apr_bucket_eos_create(bb->bucket_alloc));
+    return ap_pass_brigade_fchk(r, bb, NULL);
+}
+
 /* zstd.h declares parts of the API only for the version it ships with, so
  * the libzstd loaded must be the major.minor the module was built against.
  * This runs before any directive is read. A static build always passes.
@@ -1138,6 +1521,188 @@ static int zstd_pre_config(apr_pool_t *pconf, apr_pool_t *plog,
     return OK;
 }
 
+static int dcz_compress(apr_pool_t *p, server_rec *s, zstd_dcz_dict_t *dict) {
+
+    size_t bound = ZSTD_compressBound(dict->size);
+    size_t rv;
+    char *buf;
+    ZSTD_CCtx *cctx;
+
+    buf = malloc(bound);
+    cctx = ZSTD_createCCtx();
+    if (!buf || !cctx) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, APLOGNO(30323)
+                     "ZstdDczDictionary '%s': out of memory", dict->file);
+        free(buf);
+        ZSTD_freeCCtx(cctx);
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    rv = ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel,
+                                ZSTD_DCZ_ZST_LEVEL);
+    if (!ZSTD_isError(rv)) {
+        rv = ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1);
+    }
+    if (!ZSTD_isError(rv)) {
+        rv = ZSTD_compress2(cctx, buf, bound, dict->data, dict->size);
+    }
+    ZSTD_freeCCtx(cctx);
+
+    if (ZSTD_isError(rv)) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, APLOGNO(30325)
+                     "ZstdDczDictionary '%s' could not be compressed: %s",
+                     dict->file, ZSTD_getErrorName(rv));
+        free(buf);
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    dict->zst = apr_pmemdup(p, buf, rv);
+    dict->zst_size = rv;
+    free(buf);
+    dict->zst_etag = apr_psprintf(p, "\"%.16s-%.8s\"", dict->hex,
+                                  ap_md5_binary(p, (const unsigned char *)
+                                                dict->zst,
+                                                (int) dict->zst_size));
+    return OK;
+}
+
+static apr_status_t dcz_free_cdict(void *data) {
+
+    ZSTD_freeCDict(data);
+    return APR_SUCCESS;
+}
+
+static zstd_dcz_cdict_t *dcz_cdict(apr_pool_t *p, server_rec *s,
+                                   zstd_dcz_load_t *load,
+                                   zstd_dcz_dict_t *dict, int level) {
+
+    zstd_dcz_cdict_t *cd;
+    ZSTD_compressionParameters params;
+    int i;
+
+    for (i = 0; i < load->cdicts->nelts; i++) {
+        cd = APR_ARRAY_IDX(load->cdicts, i, zstd_dcz_cdict_t *);
+        if (cd->dict == dict && cd->level == level) {
+            return cd;
+        }
+    }
+
+    params = ZSTD_getCParams(level, 0, dict->size);
+
+    /* The fast levels' own tables reach only the dictionary's tail. */
+    if (params.hashLog < ZSTD_DCZ_TABLE_LOG_MIN) {
+        params.hashLog = ZSTD_DCZ_TABLE_LOG_MIN;
+    }
+    if (params.strategy != ZSTD_fast
+        && params.chainLog < ZSTD_DCZ_TABLE_LOG_MIN) {
+        params.chainLog = ZSTD_DCZ_TABLE_LOG_MIN;
+    }
+    if (level > 19) {
+        params.hashLog = params.hashLog < ZSTD_CAP_HASH_LOG
+                         ? params.hashLog : ZSTD_CAP_HASH_LOG;
+        params.chainLog = params.chainLog < ZSTD_CAP_CHAIN_LOG
+                          ? params.chainLog : ZSTD_CAP_CHAIN_LOG;
+    }
+
+    cd = apr_pcalloc(p, sizeof(*cd));
+    cd->dict = dict;
+    cd->level = level;
+    cd->cdict = ZSTD_createCDict_advanced(dict->data, dict->size,
+                                          ZSTD_dlm_byRef, ZSTD_dct_rawContent,
+                                          params, ZSTD_defaultCMem);
+    if (!cd->cdict) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, s, APLOGNO(30327)
+                     "ZSTD_createCDict_advanced() failed for "
+                     "ZstdDczDictionary '%s' at level %d", dict->file, level);
+        return NULL;
+    }
+    apr_pool_cleanup_register(p, cd->cdict, dcz_free_cdict,
+                              apr_pool_cleanup_null);
+
+    APR_ARRAY_PUSH(load->cdicts, zstd_dcz_cdict_t *) = cd;
+    return cd;
+}
+
+/* Only a file that a server serving dcz names is read. */
+static int zstd_check_config(apr_pool_t *pconf, apr_pool_t *plog,
+                             apr_pool_t *ptemp, server_rec *main_server) {
+
+    zstd_server_config_t *conf;
+    zstd_dcz_dict_t *dict;
+    server_rec *s;
+    const char *err;
+
+    (void)plog;
+
+    for (s = main_server; s; s = s->next) {
+        conf = ap_get_module_config(s->module_config, &zstd_module);
+        dict = conf->dcz_dict;
+        if (!dcz_serves(s) || dict->data) {
+            continue;
+        }
+        err = dcz_read(pconf, ptemp, dict->file, 0, &dict->data,
+                       &dict->size);
+        if (err) {
+            ap_log_error(APLOG_MARK, APLOG_STARTUP | APLOG_EMERG, 0, NULL,
+                         APLOGNO(30343) "Error on line %d of %s: %s",
+                         conf->dcz_directive->line_num,
+                         conf->dcz_directive->filename, err);
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+    }
+    return OK;
+}
+
+static int dcz_setup(apr_pool_t *p, server_rec *main_server) {
+
+    zstd_dcz_load_t *load = dcz_load(p);
+    zstd_server_config_t *conf;
+    zstd_dcz_dict_t *dict;
+    zstd_dcz_cdict_t *cd;
+    server_rec *s;
+    apr_size_t total;
+    int i, j, n;
+
+    for (i = 0; i < load->dicts->nelts; i++) {
+        dict = APR_ARRAY_IDX(load->dicts, i, zstd_dcz_dict_t *);
+        if (dict->data && dcz_compress(p, main_server, dict) != OK) {
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+    }
+
+    for (s = main_server; s; s = s->next) {
+        conf = ap_get_module_config(s->module_config, &zstd_module);
+        if (dcz_serves(s) && !conf->dcz_cdict) {
+            conf->dcz_cdict = dcz_cdict(p, s, load, conf->dcz_dict,
+                                        conf->compression_level);
+            if (!conf->dcz_cdict) {
+                return HTTP_INTERNAL_SERVER_ERROR;
+            }
+        }
+    }
+
+    for (i = 0; i < load->dicts->nelts; i++) {
+        dict = APR_ARRAY_IDX(load->dicts, i, zstd_dcz_dict_t *);
+        if (!dict->data) {
+            continue;
+        }
+        total = 0;
+        n = 0;
+        for (j = 0; j < load->cdicts->nelts; j++) {
+            cd = APR_ARRAY_IDX(load->cdicts, j, zstd_dcz_cdict_t *);
+            if (cd->dict == dict) {
+                total += ZSTD_sizeof_CDict(cd->cdict);
+                n++;
+            }
+        }
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, main_server, APLOGNO(30329)
+                     "ZstdDczDictionary '%s': %" APR_SIZE_T_FMT " bytes, "
+                     "SHA-256 %s, %d CDicts of %" APR_SIZE_T_FMT " bytes in "
+                     "total", dict->file, dict->size, dict->hex, n, total);
+    }
+    return OK;
+}
+
 static apr_status_t zstd_post_config(
         apr_pool_t *p, 
         apr_pool_t *plog,
@@ -1151,6 +1716,12 @@ static apr_status_t zstd_post_config(
     (void)plog;
     (void)ptemp;
 
+    /* httpd reads its configuration twice at startup; the first is a check. */
+    if (ap_state_query(AP_SQ_MAIN_STATE) != AP_SQ_MS_CREATE_PRE_CONFIG
+        && dcz_setup(p, s) != OK) {
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
     ap_log_error(APLOG_MARK, APLOG_INFO, 0, s, APLOGNO(30307)
                  "mod_zstd cl:%d, wk:%d (v%s, zstd %s)",
                  conf->compression_level,
@@ -1163,15 +1734,20 @@ static apr_status_t zstd_post_config(
 
 static void register_hooks(apr_pool_t *p) {
 
+    static const char *const before_cache[] = { "mod_cache.c", NULL };
+
     (void)p;
 
     ap_register_output_filter("ZSTD_COMPRESS", compress_filter, NULL,
                               AP_FTYPE_CONTENT_SET);
     ap_hook_pre_config(zstd_pre_config, NULL, NULL, APR_HOOK_MIDDLE);
+    ap_hook_check_config(zstd_check_config, NULL, NULL, APR_HOOK_MIDDLE);
     ap_hook_post_config(zstd_post_config, NULL, NULL, APR_HOOK_LAST);
     /* After every other handler, before the default handler. */
     ap_hook_handler(zstd_static_handler, NULL, NULL,
                     APR_HOOK_REALLY_LAST - 1);
+    ap_hook_quick_handler(zstd_dcz_handler, NULL, before_cache,
+                          APR_HOOK_FIRST);
 }
 
 static const command_rec cmds[] = {
@@ -1195,6 +1771,19 @@ static const command_rec cmds[] = {
                   NULL, OR_FILEINFO,
                   "Send FILE.zst for FILE: 'Off' (default), 'On' for clients "
                   "that accept zstd, 'Always' for every client"),
+    AP_INIT_TAKE1("ZstdDczDictionary", set_dcz_dictionary,
+                  NULL, RSRC_CONF,
+                  "A dcz dictionary file whose name holds its SHA-256; "
+                  "without one there is no dcz"),
+    AP_INIT_TAKE1("ZstdDczDictionaryURI", set_dcz_uri,
+                  NULL, RSRC_CONF,
+                  "The path the dcz dictionary is served at (default "
+                  ZSTD_DCZ_DEFAULT_URI ")"),
+    AP_INIT_FLAG("ZstdDcz", ap_set_flag_slot,
+                 (void *)APR_OFFSETOF(zstd_dir_config_t, dcz),
+                 RSRC_CONF | ACCESS_CONF,
+                 "Serve the dcz dictionary (at server level) and use it "
+                 "(default On); needs ZstdDczDictionary"),
     AP_INIT_TAKE1("ZstdAlterETag", set_etag_mode,
                   NULL, RSRC_CONF,
                   "Set how mod_zstd should modify ETag response headers: "

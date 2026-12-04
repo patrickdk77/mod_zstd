@@ -25,6 +25,12 @@
 #define ZSTD_CAP_HASH_LOG 22
 #define ZSTD_CAP_CHAIN_LOG 24
 
+#define ZSTD_DCZ_HASH_LEN 32
+#define ZSTD_DCZ_MAX_SIZE (100 * 1024 * 1024)
+#define ZSTD_DCZ_TABLE_LOG_MIN 18
+#define ZSTD_DCZ_ZST_LEVEL 12
+#define ZSTD_DCZ_DEFAULT_URI "/zstd-dcz-dictionary"
+
 typedef enum {
     ETAG_MODE_ADDSUFFIX = 0,
     ETAG_MODE_NOCHANGE = 1,
@@ -37,6 +43,31 @@ typedef enum {
     STATIC_MODE_ALWAYS = 2
 } static_mode_e;
 
+/* The hash comes from the file name, not from the bytes. */
+typedef struct zstd_dcz_dict_t {
+    const char *file;
+    const char *data;
+    apr_size_t size;
+    const char *zst;
+    apr_size_t zst_size;
+    const char *etag;
+    const char *zst_etag;
+    unsigned char hash[ZSTD_DCZ_HASH_LEN];
+    char hex[2 * ZSTD_DCZ_HASH_LEN + 1];
+} zstd_dcz_dict_t;
+
+typedef struct zstd_dcz_cdict_t {
+    zstd_dcz_dict_t *dict;
+    int level;
+    ZSTD_CDict *cdict;
+} zstd_dcz_cdict_t;
+
+/* What one configuration load has read and built */
+typedef struct zstd_dcz_load_t {
+    apr_array_header_t *dicts;
+    apr_array_header_t *cdicts;
+} zstd_dcz_load_t;
+
 typedef struct zstd_server_config_t {
     int compression_level, workers;
     etag_mode_e etag_mode;
@@ -45,6 +76,10 @@ typedef struct zstd_server_config_t {
     const char *note_output_name;
     unsigned int compression_level_set:1;
     unsigned int etag_mode_set:1;
+    zstd_dcz_dict_t *dcz_dict;
+    const ap_directive_t *dcz_directive;
+    const char *dcz_uri;
+    zstd_dcz_cdict_t *dcz_cdict;
 } zstd_server_config_t;
 
 /* -1 in a field means not set here */
@@ -52,6 +87,7 @@ typedef struct zstd_dir_config_t {
     apr_off_t min_length;
     int target_cblock_size;
     int static_mode;
+    int dcz;
 } zstd_dir_config_t;
 
 #define ZSTD_Q_UNSET -1

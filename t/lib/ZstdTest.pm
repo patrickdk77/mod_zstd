@@ -24,8 +24,8 @@ use IO::Socket::INET;
 use POSIX qw(:sys_wait_h);
 use Time::HiRes qw(sleep time);
 
-our @EXPORT = qw(start_httpd config_test zstd_decode zstd_decode_partial
-                 zstd_frames gen_text write_file read_file);
+our @EXPORT = qw(start_httpd config_test rename_module zstd_decode
+                 zstd_decode_partial zstd_frames gen_text write_file read_file);
 
 my @servers;
 
@@ -222,17 +222,74 @@ sub start_httpd {
     die "ZstdTest: httpd did not start: no free port";
 }
 
-# Run httpd -t on a generated config. Returns (exit status, output).
+# Run httpd -t on a generated config. Returns (exit status, output). A run
+# that takes longer than the timeout option (default 30 seconds) is killed
+# and returns 124.
 sub config_test {
     my (%opt) = @_;
     my $self = _setup(%opt);
     my $root = $self->{root};
     write_file("$root/conf/httpd.conf", $self->_conf(_free_port()));
     my $pid = $self->_spawn('-t', '-f', "$root/conf/httpd.conf");
-    waitpid($pid, 0);
-    my $status = $? >> 8;
+    my $deadline = time + ($opt{timeout} || 30);
+    my $status;
+    while (1) {
+        if (waitpid($pid, WNOHANG) == $pid) {
+            $status = $? >> 8;
+            last;
+        }
+        if (time > $deadline) {
+            kill('KILL', $pid);
+            waitpid($pid, 0);
+            $status = 124;
+            last;
+        }
+        sleep(0.05);
+    }
     return ($status, read_file("$root/logs/stderr")
                      . (-e "$root/logs/error_log" ? read_file("$root/logs/error_log") : ''));
+}
+
+# The LoadModule line of a test module whose directive "ZtRename FROM TO"
+# renames FROM to TO when httpd reads it, after the directives above it.
+# apxs (ZT_APXS, or the one next to ZT_HTTPD) builds it once. Returns undef
+# without apxs.
+my $rename_so;
+sub rename_module {
+    my $apxs = $ENV{ZT_APXS} || dirname($ENV{ZT_HTTPD}) . '/apxs';
+    return undef unless -x $apxs;
+    if (!$rename_so) {
+        my $dir = tempdir('mod-XXXXXXXX', DIR => $ENV{ZT_TMP} || File::Spec->tmpdir,
+                          CLEANUP => 1);
+        write_file("$dir/mod_zt_rename.c", <<'C');
+#include "httpd.h"
+#include "http_config.h"
+#include "apr_file_io.h"
+
+static const char *set_rename(cmd_parms *cmd, void *dummy, const char *from,
+                              const char *to)
+{
+    (void)dummy;
+    if (apr_file_rename(from, to, cmd->temp_pool) != APR_SUCCESS) {
+        return "ZtRename failed";
+    }
+    return NULL;
+}
+
+static const command_rec rename_cmds[] = {
+    AP_INIT_TAKE2("ZtRename", set_rename, NULL, RSRC_CONF, "Rename FROM to TO"),
+    {NULL}
+};
+
+module AP_MODULE_DECLARE_DATA zt_rename_module = {
+    STANDARD20_MODULE_STUFF, NULL, NULL, NULL, NULL, rename_cmds, NULL
+};
+C
+        system("cd '$dir' && '$apxs' -c mod_zt_rename.c > build.log 2>&1") == 0
+            or die "apxs failed:\n" . read_file("$dir/build.log");
+        $rename_so = "$dir/.libs/mod_zt_rename.so";
+    }
+    return "LoadModule zt_rename_module $rename_so\n";
 }
 
 sub port { $_[0]{port} }
@@ -245,6 +302,19 @@ sub h2c  { $_[0]{h2c} }
 sub protocol { $_[0]{h2c} ? 'HTTP/2.0' : 'HTTP/1.1' }
 
 sub error_log { read_file("$_[0]{root}/logs/error_log") }
+
+# The error log once it matches $re, or as it is after 20 seconds.
+sub error_log_until {
+    my ($self, $re) = @_;
+    my $deadline = time + 20;
+    my $log;
+    while (1) {
+        $log = $self->error_log;
+        last if $log =~ $re || time > $deadline;
+        sleep(0.05);
+    }
+    return $log;
+}
 
 # The access log lines, waiting until at least $n are there.
 sub access_log {
