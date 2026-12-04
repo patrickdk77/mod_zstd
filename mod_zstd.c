@@ -370,7 +370,7 @@ static void parse_accept_encoding_value(const char *p, const char *last,
     while (p < last) {
         const char *name;
         apr_size_t len;
-        int q, nq, bad;
+        int q, nq, bad, *coding;
 
         if (*p == ' ' || *p == '\t' || *p == ',') {
             p++;
@@ -443,9 +443,17 @@ static void parse_accept_encoding_value(const char *p, const char *last,
             q = 0;
         }
 
-        if (len == 4 && ap_cstr_casecmpn(name, "zstd", 4) == 0
-            && ae->zstd == ZSTD_Q_UNSET) {
-            ae->zstd = q;
+        coding = NULL;
+        if (len == 4 && ap_cstr_casecmpn(name, "zstd", 4) == 0) {
+            coding = &ae->zstd;
+        } else if (len == 2 && ap_cstr_casecmpn(name, "br", 2) == 0) {
+            coding = &ae->br;
+        } else if ((len == 4 && ap_cstr_casecmpn(name, "gzip", 4) == 0)
+                   || (len == 6 && ap_cstr_casecmpn(name, "x-gzip", 6) == 0)) {
+            coding = &ae->gzip;
+        }
+        if (coding != NULL && *coding == ZSTD_Q_UNSET) {
+            *coding = q;
         }
     }
 }
@@ -522,13 +530,18 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
          */
         apr_table_mergen(r->headers_out, "Vary", "Accept-Encoding");
 
-        /* Do we have Accept-Encoding: zstd with a q above 0? */
+        /* Do we have Accept-Encoding: zstd with a q above 0, and no higher
+         * q for br or gzip? A tie goes to zstd.
+         */
         ae.zstd = ZSTD_Q_UNSET;
+        ae.br = ZSTD_Q_UNSET;
+        ae.gzip = ZSTD_Q_UNSET;
         apr_table_do(parse_accept_encoding, &ae, r->headers_in,
                      "Accept-Encoding", NULL);
         ap_log_rerror(APLOG_MARK, APLOG_TRACE1, 0, r,
-                      "Accept-Encoding: zstd q=%d", ae.zstd);
-        if (ae.zstd <= 0) {
+                      "Accept-Encoding: zstd q=%d br q=%d gzip q=%d",
+                      ae.zstd, ae.br, ae.gzip);
+        if (ae.zstd <= 0 || ae.br > ae.zstd || ae.gzip > ae.zstd) {
             ap_remove_output_filter(f);
             return ap_pass_brigade(f->next, bb);
         }

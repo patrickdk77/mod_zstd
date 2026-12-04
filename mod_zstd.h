@@ -37,6 +37,8 @@ typedef struct zstd_server_config_t {
 /* q values from Accept-Encoding, in thousandths */
 typedef struct zstd_accept_t {
     int zstd;
+    int br;
+    int gzip;
 } zstd_accept_t;
 
 typedef struct zstd_ctx_t {
