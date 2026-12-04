@@ -52,6 +52,9 @@ typedef struct zstd_dcz_dict_t {
     apr_size_t zst_size;
     const char *etag;
     const char *zst_etag;
+    const char *br;
+    apr_size_t br_size;
+    const char *br_etag;
     unsigned char hash[ZSTD_DCZ_HASH_LEN];
     char hex[2 * ZSTD_DCZ_HASH_LEN + 1];
 } zstd_dcz_dict_t;

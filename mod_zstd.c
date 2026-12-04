@@ -385,7 +385,7 @@ static const char *set_dcz_dictionary(cmd_parms *cmd, void *dummy,
     zstd_dcz_load_t *load;
     zstd_dcz_dict_t *dict;
     unsigned char hash[ZSTD_DCZ_HASH_LEN];
-    const char *path, *err;
+    const char *path, *br, *err;
     int i, n;
 
     (void)dummy;
@@ -446,7 +446,11 @@ static const char *set_dcz_dictionary(cmd_parms *cmd, void *dummy,
         }
     }
 
+    br = apr_pstrcat(cmd->temp_pool, path, ".br", NULL);
     err = dcz_check(cmd->temp_pool, path, 0);
+    if (!err) {
+        err = dcz_check(cmd->temp_pool, br, 1);
+    }
     if (err) {
         return err;
     }
@@ -1466,7 +1470,12 @@ static int zstd_dcz_handler(request_rec *r, int lookup) {
     }
 
     parse_accept(r, &ae);
-    if (ae.zstd > 0) {
+    if (dict->br && ae.br > 0 && ae.br >= ae.zstd) {
+        data = dict->br;
+        size = dict->br_size;
+        etag = dict->br_etag;
+        r->content_encoding = "br";
+    } else if (ae.zstd > 0) {
         data = dict->zst;
         size = dict->zst_size;
         etag = dict->zst_etag;
@@ -1642,12 +1651,24 @@ static int zstd_check_config(apr_pool_t *pconf, apr_pool_t *plog,
         }
         err = dcz_read(pconf, ptemp, dict->file, 0, &dict->data,
                        &dict->size);
+        if (!err) {
+            err = dcz_read(pconf, ptemp,
+                           apr_pstrcat(ptemp, dict->file, ".br", NULL), 1,
+                           &dict->br, &dict->br_size);
+        }
         if (err) {
             ap_log_error(APLOG_MARK, APLOG_STARTUP | APLOG_EMERG, 0, NULL,
                          APLOGNO(30343) "Error on line %d of %s: %s",
                          conf->dcz_directive->line_num,
                          conf->dcz_directive->filename, err);
             return HTTP_INTERNAL_SERVER_ERROR;
+        }
+        if (dict->br) {
+            dict->br_etag = apr_psprintf(pconf, "\"%.16s-%.8s\"", dict->hex,
+                                         ap_md5_binary(pconf,
+                                                       (const unsigned char *)
+                                                       dict->br,
+                                                       (int) dict->br_size));
         }
     }
     return OK;
@@ -1661,6 +1682,7 @@ static int dcz_setup(apr_pool_t *p, server_rec *main_server) {
     zstd_dcz_cdict_t *cd;
     server_rec *s;
     apr_size_t total;
+    const char *br;
     int i, j, n;
 
     for (i = 0; i < load->dicts->nelts; i++) {
@@ -1695,10 +1717,14 @@ static int dcz_setup(apr_pool_t *p, server_rec *main_server) {
                 n++;
             }
         }
+        br = dict->br ? apr_psprintf(p, ", br copy '%s.br' of %" APR_SIZE_T_FMT
+                                     " bytes", dict->file, dict->br_size)
+                      : "";
         ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, main_server, APLOGNO(30329)
                      "ZstdDczDictionary '%s': %" APR_SIZE_T_FMT " bytes, "
                      "SHA-256 %s, %d CDicts of %" APR_SIZE_T_FMT " bytes in "
-                     "total", dict->file, dict->size, dict->hex, n, total);
+                     "total%s", dict->file, dict->size, dict->hex, n, total,
+                     br);
     }
     return OK;
 }
