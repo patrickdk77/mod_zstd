@@ -35,7 +35,11 @@ typedef struct zstd_server_config_t {
 typedef struct zstd_ctx_t {
     ZSTD_CCtx *cctx;
     apr_bucket_brigade *bb;
+    char *buffer;
+    apr_size_t buffer_size;
+    apr_size_t out_pos;
     apr_off_t total_in;
     apr_off_t total_out;
+    int ended;
     int failed;
 } zstd_ctx_t;
