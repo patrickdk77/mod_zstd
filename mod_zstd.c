@@ -34,6 +34,9 @@ module AP_MODULE_DECLARE_DATA zstd_module;
 static void *create_server_config(apr_pool_t *p, server_rec *s) {
 
     zstd_server_config_t *conf = apr_pcalloc(p, sizeof(*conf));
+
+    (void)s;
+
     conf->compression_level = ZSTD_DEFAULT_COMPRESSION_LEVEL;
     conf->etag_mode = ETAG_MODE_ADDSUFFIX;
 
@@ -65,6 +68,8 @@ static const char *set_filter_note(cmd_parms *cmd, void *dummy,
     zstd_server_config_t *conf =
         ap_get_module_config(cmd->server->module_config, &zstd_module);
 
+    (void)dummy;
+
     if (!arg2) {
         conf->note_ratio_name = arg1;
         return NULL;
@@ -91,6 +96,9 @@ static const char *set_compression_level(cmd_parms *cmd, void *dummy,
         ap_get_module_config(cmd->server->module_config, &zstd_module);
 
     int val = atoi(arg);
+
+    (void)dummy;
+
     if (val < ZSTD_minCLevel() || val > ZSTD_maxCLevel()) {
         return apr_psprintf(
             cmd->pool, 
@@ -109,6 +117,8 @@ static const char *set_etag_mode(cmd_parms *cmd, void *dummy,
 
     zstd_server_config_t *conf =
         ap_get_module_config(cmd->server->module_config, &zstd_module);
+
+    (void)dummy;
 
     if (ap_cstr_casecmp(arg, "AddSuffix") == 0) {
         conf->etag_mode = ETAG_MODE_ADDSUFFIX;
@@ -420,7 +430,8 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
             apr_brigade_cleanup(ctx->bb);
             apr_pool_cleanup_run(r->pool, ctx, cleanup_ctx);
             ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r,
-                          "%s [c:%d w:%d] %s:%d %s:%d %s:%d",
+                          "%s [c:%d w:%d] %s:%" APR_OFF_T_FMT
+                          " %s:%" APR_OFF_T_FMT " %s:%d",
                           r->the_request,
                           conf->compression_level, conf->workers,
                           conf->note_input_name, ctx->total_in,
@@ -485,6 +496,10 @@ static apr_status_t zstd_post_config(
 
     zstd_server_config_t *conf;
     conf = ap_get_module_config(s->module_config, &zstd_module);
+
+    (void)plog;
+    (void)ptemp;
+
     ap_log_error(APLOG_MARK, APLOG_INFO, 0, s, APLOGNO(30307)
                  "mod_zstd cl:%d, wk:%d (v%s, zstd %s)",
                  conf->compression_level,
@@ -496,6 +511,8 @@ static apr_status_t zstd_post_config(
 }
 
 static void register_hooks(apr_pool_t *p) {
+
+    (void)p;
 
     ap_register_output_filter("ZSTD_COMPRESS", compress_filter, NULL,
                               AP_FTYPE_CONTENT_SET);
@@ -525,5 +542,8 @@ AP_DECLARE_MODULE(zstd) = {
     create_server_config,      /* create per-server config structure */
     NULL,                      /* merge per-server config structures */
     cmds,                      /* command apr_table_t */
-    register_hooks             /* register hooks */
+    register_hooks,            /* register hooks */
+#if defined(AP_MODULE_FLAG_NONE)
+    AP_MODULE_FLAG_NONE        /* flags */
+#endif
 };
