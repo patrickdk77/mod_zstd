@@ -763,8 +763,11 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
             }
         }
 
-        /* If the entire Content-Encoding is "identity", we can replace it. */
+        /* If the entire Content-Encoding is "identity", we can replace it.
+         * A CGI's Content-Encoding and Content-MD5 are in err_headers_out.
+         */
         if (!encoding || ap_cstr_casecmp(encoding, "identity") == 0) {
+            apr_table_unset(r->err_headers_out, "Content-Encoding");
             apr_table_setn(r->headers_out, "Content-Encoding", "zstd");
         } else {
             apr_table_mergen(r->headers_out, "Content-Encoding", "zstd");
@@ -775,6 +778,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
         }
         apr_table_unset(r->headers_out, "Content-Length");
         apr_table_unset(r->headers_out, "Content-MD5");
+        apr_table_unset(r->err_headers_out, "Content-MD5");
 
         /* Ranges of the compressed body are not served. */
         apr_table_unset(r->headers_in, "Range");
