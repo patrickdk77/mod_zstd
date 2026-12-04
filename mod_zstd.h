@@ -42,6 +42,7 @@ typedef struct zstd_server_config_t {
 /* -1 in a field means not set here */
 typedef struct zstd_dir_config_t {
     apr_off_t min_length;
+    int target_cblock_size;
 } zstd_dir_config_t;
 
 #define ZSTD_Q_UNSET -1

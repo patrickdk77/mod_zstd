@@ -70,6 +70,7 @@ static void *create_dir_config(apr_pool_t *p, char *dir) {
     (void)dir;
 
     dconf->min_length = -1;
+    dconf->target_cblock_size = -1;
     return dconf;
 }
 
@@ -81,6 +82,9 @@ static void *merge_dir_config(apr_pool_t *p, void *basev, void *addv) {
 
     dconf->min_length = add->min_length >= 0 ? add->min_length
                                              : base->min_length;
+    dconf->target_cblock_size = add->target_cblock_size >= 0
+                                ? add->target_cblock_size
+                                : base->target_cblock_size;
     return dconf;
 }
 
@@ -98,6 +102,48 @@ static const char *set_min_length(cmd_parms *cmd, void *dconfv,
     }
 
     dconf->min_length = val;
+    return NULL;
+}
+
+/* ZSTD_c_targetCBlockSize is stable from libzstd 1.5.6. Its value changed
+ * within 1.5.x, so the bounds come from the loaded library.
+ */
+static const char *set_target_cblock_size(cmd_parms *cmd, void *dconfv,
+                                          const char *arg) {
+
+    zstd_dir_config_t *dconf = dconfv;
+    apr_off_t val;
+    char *end;
+    int valid = apr_strtoff(&val, arg, &end, 10) == APR_SUCCESS
+                && end != arg && *end == '\0' && val >= 0;
+#if ZSTD_VERSION_NUMBER >= 10506
+    ZSTD_bounds bounds = ZSTD_cParam_getBounds(ZSTD_c_targetCBlockSize);
+
+    if (ZSTD_isError(bounds.error) && (!valid || val != 0)) {
+        return apr_psprintf(cmd->pool, "The loaded libzstd %s does not "
+                            "support ZstdTargetCBlockSize",
+                            ZSTD_versionString());
+    }
+
+    if (!valid || (val != 0 && (val < bounds.lowerBound
+                                || val > bounds.upperBound))) {
+        return apr_psprintf(cmd->pool, "ZstdTargetCBlockSize must be 0 or "
+                            "between %d and %d", bounds.lowerBound,
+                            bounds.upperBound);
+    }
+#else
+    (void)cmd;
+
+    if (!valid) {
+        return "ZstdTargetCBlockSize must be a number of bytes";
+    }
+    if (val != 0) {
+        return "ZstdTargetCBlockSize needs libzstd 1.5.6 or newer, "
+               "mod_zstd was built with libzstd " ZSTD_VERSION_STRING;
+    }
+#endif
+
+    dconf->target_cblock_size = (int) val;
     return NULL;
 }
 
@@ -183,6 +229,7 @@ static apr_status_t cleanup_ctx(void *data) {
 }
 
 static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
+                              zstd_dir_config_t *dconf,
                               apr_bucket_alloc_t *alloc,
                               apr_pool_t *pool,
                               request_rec* r,
@@ -239,6 +286,23 @@ static zstd_ctx_t *create_ctx(zstd_server_config_t* conf,
                       conf->workers,
                       ZSTD_getErrorName(rvsp));
     }
+
+#if ZSTD_VERSION_NUMBER >= 10506
+    if (dconf->target_cblock_size > 0) {
+        rvsp = ZSTD_CCtx_setParameter(ctx->cctx, ZSTD_c_targetCBlockSize,
+                                      dconf->target_cblock_size);
+        if (ZSTD_isError(rvsp)) {
+            ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r, APLOGNO(30319)
+                          "[CREATE_CTX] ZSTD_c_targetCBlockSize(%d): %s",
+                          dconf->target_cblock_size,
+                          ZSTD_getErrorName(rvsp));
+            ZSTD_freeCCtx(ctx->cctx);
+            return NULL;
+        }
+    }
+#else
+    (void)dconf;
+#endif
 
     /* With the body's length libzstd sizes the window and tables to fit,
      * and the frame header carries the length.
@@ -691,7 +755,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
 
         /* Without a context the response goes out as it is. */
         if (r->status != HTTP_NOT_MODIFIED && !r->header_only) {
-            ctx = create_ctx(conf, f->c->bucket_alloc, r->pool, f->r,
+            ctx = create_ctx(conf, dconf, f->c->bucket_alloc, r->pool, f->r,
                              length);
             if (ctx == NULL) {
                 ap_remove_output_filter(f);
@@ -949,6 +1013,10 @@ static const command_rec cmds[] = {
                   NULL, RSRC_CONF | ACCESS_CONF,
                   "Responses whose Content-Length is below this number of "
                   "bytes are not compressed (default 0)"),
+    AP_INIT_TAKE1("ZstdTargetCBlockSize", set_target_cblock_size,
+                  NULL, RSRC_CONF | ACCESS_CONF,
+                  "Target size in bytes of each compressed block, so a client "
+                  "can decode sooner; 0 (default) leaves it to libzstd"),
     AP_INIT_TAKE1("ZstdAlterETag", set_etag_mode,
                   NULL, RSRC_CONF,
                   "Set how mod_zstd should modify ETag response headers: "
