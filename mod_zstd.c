@@ -18,6 +18,7 @@
 #include "http_core.h"
 #include "http_log.h"
 #include "http_protocol.h"
+#include "http_request.h"
 #include "apr_strings.h"
 
 #include <zstd.h>
@@ -71,6 +72,7 @@ static void *create_dir_config(apr_pool_t *p, char *dir) {
 
     dconf->min_length = -1;
     dconf->target_cblock_size = -1;
+    dconf->static_mode = -1;
     return dconf;
 }
 
@@ -85,6 +87,8 @@ static void *merge_dir_config(apr_pool_t *p, void *basev, void *addv) {
     dconf->target_cblock_size = add->target_cblock_size >= 0
                                 ? add->target_cblock_size
                                 : base->target_cblock_size;
+    dconf->static_mode = add->static_mode >= 0 ? add->static_mode
+                                               : base->static_mode;
     return dconf;
 }
 
@@ -144,6 +148,26 @@ static const char *set_target_cblock_size(cmd_parms *cmd, void *dconfv,
 #endif
 
     dconf->target_cblock_size = (int) val;
+    return NULL;
+}
+
+static const char *set_static(cmd_parms *cmd, void *dconfv,
+                              const char *arg) {
+
+    zstd_dir_config_t *dconf = dconfv;
+
+    (void)cmd;
+
+    if (ap_cstr_casecmp(arg, "Off") == 0) {
+        dconf->static_mode = STATIC_MODE_OFF;
+    } else if (ap_cstr_casecmp(arg, "On") == 0) {
+        dconf->static_mode = STATIC_MODE_ON;
+    } else if (ap_cstr_casecmp(arg, "Always") == 0) {
+        dconf->static_mode = STATIC_MODE_ALWAYS;
+    } else {
+        return "ZstdStatic accepts only 'Off', 'On' and 'Always'";
+    }
+
     return NULL;
 }
 
@@ -652,6 +676,24 @@ static int parse_accept_encoding(void *rec, const char *key,
     return 1;
 }
 
+/* Does the client accept zstd with a q above 0, and no higher q for br or
+ * gzip? A tie goes to zstd.
+ */
+static int accepts_zstd(request_rec *r) {
+
+    zstd_accept_t ae;
+
+    ae.zstd = ZSTD_Q_UNSET;
+    ae.br = ZSTD_Q_UNSET;
+    ae.gzip = ZSTD_Q_UNSET;
+    apr_table_do(parse_accept_encoding, &ae, r->headers_in,
+                 "Accept-Encoding", NULL);
+    ap_log_rerror(APLOG_MARK, APLOG_TRACE1, 0, r,
+                  "Accept-Encoding: zstd q=%d br q=%d gzip q=%d",
+                  ae.zstd, ae.br, ae.gzip);
+    return ae.zstd > 0 && ae.br <= ae.zstd && ae.gzip <= ae.zstd;
+}
+
 static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
 
     request_rec *r = f->r;
@@ -671,7 +713,6 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
         const char *token;
         const char *clen;
         apr_off_t length = -1;
-        zstd_accept_t ae;
         zstd_dir_config_t *dconf;
 
         /* Only work on main request, not subrequests, that are not
@@ -737,18 +778,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
          */
         apr_table_mergen(r->headers_out, "Vary", "Accept-Encoding");
 
-        /* Do we have Accept-Encoding: zstd with a q above 0, and no higher
-         * q for br or gzip? A tie goes to zstd.
-         */
-        ae.zstd = ZSTD_Q_UNSET;
-        ae.br = ZSTD_Q_UNSET;
-        ae.gzip = ZSTD_Q_UNSET;
-        apr_table_do(parse_accept_encoding, &ae, r->headers_in,
-                     "Accept-Encoding", NULL);
-        ap_log_rerror(APLOG_MARK, APLOG_TRACE1, 0, r,
-                      "Accept-Encoding: zstd q=%d br q=%d gzip q=%d",
-                      ae.zstd, ae.br, ae.gzip);
-        if (ae.zstd <= 0 || ae.br > ae.zstd || ae.gzip > ae.zstd) {
+        if (!accepts_zstd(r)) {
             ap_remove_output_filter(f);
             return ap_pass_brigade(f->next, bb);
         }
@@ -972,6 +1002,91 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
     return APR_SUCCESS;
 }
 
+/* ZstdStatic: point r at FILE.zst and let the default handler send it. */
+static int zstd_static_handler(request_rec *r) {
+
+    zstd_dir_config_t *dconf;
+    apr_finfo_t finfo, link;
+    apr_file_t *fd;
+    apr_status_t rv;
+    const char *why = NULL;
+    char *path;
+    int opts;
+
+    if (r->main || r->method_number != M_GET || r->content_encoding
+        || !r->filename || (r->path_info && *r->path_info)
+        || (r->finfo.filetype != APR_REG
+            && r->finfo.filetype != APR_NOFILE)) {
+        return DECLINED;
+    }
+
+    dconf = ap_get_module_config(r->per_dir_config, &zstd_module);
+    if (dconf->static_mode != STATIC_MODE_ON
+        && dconf->static_mode != STATIC_MODE_ALWAYS) {
+        return DECLINED;
+    }
+
+    path = apr_pstrcat(r->pool, r->filename, ".zst", NULL);
+    rv = apr_stat(&finfo, path, APR_FINFO_MIN | APR_FINFO_LINK, r->pool);
+    if ((rv != APR_SUCCESS && rv != APR_INCOMPLETE)
+        || !(finfo.valid & APR_FINFO_TYPE)) {
+        return DECLINED;
+    }
+
+    /* FILE's access checks cover the .zst, and FILE's Options its symlink. */
+    if (finfo.filetype == APR_LNK) {
+        opts = ap_allow_options(r);
+        if (!(opts & (OPT_SYM_LINKS | OPT_SYM_OWNER))) {
+            why = "Options allow no symlink";
+        }
+        else if (!(opts & OPT_SYM_OWNER)) {
+            if (apr_stat(&finfo, path, APR_FINFO_MIN, r->pool)
+                != APR_SUCCESS) {
+                why = "the symlink's target is not accessible";
+            }
+        }
+        else if (apr_stat(&link, path, APR_FINFO_LINK | APR_FINFO_OWNER,
+                          r->pool) != APR_SUCCESS
+                 || apr_stat(&finfo, path, APR_FINFO_MIN | APR_FINFO_OWNER,
+                             r->pool) != APR_SUCCESS
+                 || apr_uid_compare(finfo.user, link.user) != APR_SUCCESS) {
+            why = "SymLinksIfOwnerMatch and the target has another owner";
+        }
+    }
+    if (!why && finfo.filetype != APR_REG) {
+        why = "not a regular file";
+    }
+    if (!why) {
+        if (apr_file_open(&fd, path, APR_READ | APR_BINARY, 0, r->pool)
+            != APR_SUCCESS) {
+            why = "cannot be opened";
+        }
+        else {
+            apr_file_close(fd);
+        }
+    }
+    if (why) {
+        ap_log_rerror(APLOG_MARK, APLOG_DEBUG, 0, r, APLOGNO(30341)
+                      "ZstdStatic: not sending %s: %s", path, why);
+        return DECLINED;
+    }
+
+    if (dconf->static_mode == STATIC_MODE_ON) {
+        /* Error responses for FILE, such as its 404, keep err_headers_out. */
+        apr_table_mergen(r->err_headers_out, "Vary", "Accept-Encoding");
+        if (!accepts_zstd(r)) {
+            return DECLINED;
+        }
+    }
+
+    ap_log_rerror(APLOG_MARK, APLOG_TRACE1, 0, r, "ZstdStatic: sending %s",
+                  path);
+    r->filename = path;
+    r->finfo = finfo;
+    r->content_encoding = "zstd";
+    return DECLINED;
+}
+
 /* zstd.h declares parts of the API only for the version it ships with, so
  * the libzstd loaded must be the major.minor the module was built against.
  * This runs before any directive is read. A static build always passes.
@@ -1027,6 +1142,9 @@ static void register_hooks(apr_pool_t *p) {
                               AP_FTYPE_CONTENT_SET);
     ap_hook_pre_config(zstd_pre_config, NULL, NULL, APR_HOOK_MIDDLE);
     ap_hook_post_config(zstd_post_config, NULL, NULL, APR_HOOK_LAST);
+    /* After every other handler, before the default handler. */
+    ap_hook_handler(zstd_static_handler, NULL, NULL,
+                    APR_HOOK_REALLY_LAST - 1);
 }
 
 static const command_rec cmds[] = {
@@ -1046,6 +1164,10 @@ static const command_rec cmds[] = {
                   NULL, RSRC_CONF | ACCESS_CONF,
                   "Target size in bytes of each compressed block, so a client "
                   "can decode sooner; 0 (default) leaves it to libzstd"),
+    AP_INIT_TAKE1("ZstdStatic", set_static,
+                  NULL, OR_FILEINFO,
+                  "Send FILE.zst for FILE: 'Off' (default), 'On' for clients "
+                  "that accept zstd, 'Always' for every client"),
     AP_INIT_TAKE1("ZstdAlterETag", set_etag_mode,
                   NULL, RSRC_CONF,
                   "Set how mod_zstd should modify ETag response headers: "

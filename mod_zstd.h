@@ -31,6 +31,12 @@ typedef enum {
     ETAG_MODE_REMOVE = 2
 } etag_mode_e;
 	
+typedef enum {
+    STATIC_MODE_OFF = 0,
+    STATIC_MODE_ON = 1,
+    STATIC_MODE_ALWAYS = 2
+} static_mode_e;
+
 typedef struct zstd_server_config_t {
     int compression_level, workers;
     etag_mode_e etag_mode;
@@ -43,6 +49,7 @@ typedef struct zstd_server_config_t {
 typedef struct zstd_dir_config_t {
     apr_off_t min_length;
     int target_cblock_size;
+    int static_mode;
 } zstd_dir_config_t;
 
 #define ZSTD_Q_UNSET -1
