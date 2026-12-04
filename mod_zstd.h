@@ -32,6 +32,13 @@ typedef struct zstd_server_config_t {
     const char *note_output_name;
 } zstd_server_config_t;
 
+#define ZSTD_Q_UNSET -1
+
+/* q values from Accept-Encoding, in thousandths */
+typedef struct zstd_accept_t {
+    int zstd;
+} zstd_accept_t;
+
 typedef struct zstd_ctx_t {
     ZSTD_CCtx *cctx;
     apr_bucket_brigade *bb;

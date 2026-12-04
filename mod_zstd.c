@@ -292,6 +292,174 @@ static const char *get_content_encoding(request_rec *r) {
     return encoding;
 }
 
+/* Accept-Encoding as RFC 9110 section 12.5.3 defines it. q values are in
+ * thousandths, 0 to 1000. A missing q is 1000, a malformed one makes the
+ * element 0, and the first element for a coding wins.
+ */
+static int is_tchar(char c) {
+
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')) {
+        return 1;
+    }
+    return c != '\0' && strchr("!#$%&'*+-.^_`|~", c) != NULL;
+}
+
+static const char *skip_ows(const char *p, const char *last) {
+
+    while (p < last && (*p == ' ' || *p == '\t')) {
+        p++;
+    }
+    return p;
+}
+
+static const char *skip_quoted(const char *p, const char *last) {
+
+    for (p++; p < last; p++) {
+        if (*p == '\\') {
+            if (++p == last) {
+                break;
+            }
+            continue;
+        }
+        if (*p == '"') {
+            return p + 1;
+        }
+    }
+    return last;
+}
+
+static const char *skip_element(const char *p, const char *last) {
+
+    while (p < last && *p != ',') {
+        if (*p == '"') {
+            p = skip_quoted(p, last);
+            continue;
+        }
+        p++;
+    }
+    return p;
+}
+
+static int parse_q(const char *p, const char *last) {
+
+    int q, scale;
+
+    if (p == last || (*p != '0' && *p != '1')) {
+        return -1;
+    }
+    q = (*p++ - '0') * 1000;
+    if (p == last) {
+        return q;
+    }
+    if (*p++ != '.') {
+        return -1;
+    }
+    for (scale = 100; p < last; p++, scale /= 10) {
+        if (scale == 0 || *p < '0' || *p > '9') {
+            return -1;
+        }
+        q += (*p - '0') * scale;
+    }
+    return q > 1000 ? -1 : q;
+}
+
+static void parse_accept_encoding_value(const char *p, const char *last,
+                                        zstd_accept_t *ae) {
+
+    while (p < last) {
+        const char *name;
+        apr_size_t len;
+        int q, nq, bad;
+
+        if (*p == ' ' || *p == '\t' || *p == ',') {
+            p++;
+            continue;
+        }
+
+        name = p;
+        while (p < last && is_tchar(*p)) {
+            p++;
+        }
+        len = p - name;
+        p = skip_ows(p, last);
+
+        /* After the coding only parameters, a comma or the end may follow. */
+        if (len == 0 || (p < last && *p != ';' && *p != ',')) {
+            p = skip_element(p, last);
+            continue;
+        }
+
+        q = 1000;
+        nq = 0;
+        bad = 0;
+
+        while (p < last && *p == ';') {
+            const char *pname, *value;
+            apr_size_t plen;
+            int quoted = 0;
+
+            p = skip_ows(p + 1, last);
+            if (p == last || *p == ';' || *p == ',') {
+                continue;
+            }
+
+            pname = p;
+            while (p < last && is_tchar(*p)) {
+                p++;
+            }
+            plen = p - pname;
+            if (plen == 0 || p == last || *p != '=') {
+                bad = 1;
+                break;
+            }
+
+            value = ++p;
+            if (p < last && *p == '"') {
+                p = skip_quoted(p, last);
+                quoted = 1;
+            } else {
+                while (p < last && is_tchar(*p)) {
+                    p++;
+                }
+            }
+
+            if (plen == 1 && (*pname == 'q' || *pname == 'Q')) {
+                nq++;
+                q = quoted ? -1 : parse_q(value, p);
+            }
+
+            p = skip_ows(p, last);
+            if (q < 0 || (p < last && *p != ';' && *p != ',')) {
+                bad = 1;
+                break;
+            }
+        }
+
+        if (bad) {
+            p = skip_element(p, last);
+        }
+        if (bad || nq > 1) {
+            q = 0;
+        }
+
+        if (len == 4 && ap_cstr_casecmpn(name, "zstd", 4) == 0
+            && ae->zstd == ZSTD_Q_UNSET) {
+            ae->zstd = q;
+        }
+    }
+}
+
+/* apr_table_do callback: parse one Accept-Encoding field. */
+static int parse_accept_encoding(void *rec, const char *key,
+                                 const char *value) {
+
+    (void)key;
+
+    parse_accept_encoding_value(value, value + strlen(value), rec);
+    return 1;
+}
+
 static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
 
     request_rec *r = f->r;
@@ -309,8 +477,7 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
     if (!ctx) {
         const char *encoding;
         const char *token;
-        const char *accepts;
-        const char *q = NULL;
+        zstd_accept_t ae;
 
         /* Only work on main request, not subrequests, that are not
          * a 204 response with no content, and are not tagged with the
@@ -354,38 +521,14 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
          * that.
          */
         apr_table_mergen(r->headers_out, "Vary", "Accept-Encoding");
-        accepts = apr_table_get(r->headers_in, "Accept-Encoding");
-        if (!accepts) {
-            ap_remove_output_filter(f);
-            return ap_pass_brigade(f->next, bb);
-        }
 
-        /* Do we have Accept-Encoding: zstd? */
-        token = ap_get_token(r->pool, &accepts, 0);
-        while (token && token[0] && ap_cstr_casecmp(token, "zstd") != 0) {
-            while (*accepts == ';') {
-                ++accepts;
-                ap_get_token(r->pool, &accepts, 1);
-            }
-            if (*accepts == ',') {
-                ++accepts;
-            }
-            token = (*accepts) ? ap_get_token(r->pool, &accepts, 0) : NULL;
-        }
-
-        /* Find the qvalue, if provided */
-        if (*accepts) {
-            while (*accepts == ';') {
-                ++accepts;
-            }
-            q = ap_get_token(r->pool, &accepts, 1);
-            ap_log_rerror(APLOG_MARK, APLOG_TRACE1, 0, r,
-                          "token: '%s' - q: '%s'", token ? token : "NULL", q);
-        }
-
-        /* No acceptable token found or q=0 */
-        if (!token || token[0] == '\0' ||
-            (q && strlen(q) >= 3 && strncmp("q=0.000", q, strlen(q)) == 0)) {
+        /* Do we have Accept-Encoding: zstd with a q above 0? */
+        ae.zstd = ZSTD_Q_UNSET;
+        apr_table_do(parse_accept_encoding, &ae, r->headers_in,
+                     "Accept-Encoding", NULL);
+        ap_log_rerror(APLOG_MARK, APLOG_TRACE1, 0, r,
+                      "Accept-Encoding: zstd q=%d", ae.zstd);
+        if (ae.zstd <= 0) {
             ap_remove_output_filter(f);
             return ap_pass_brigade(f->next, bb);
         }
