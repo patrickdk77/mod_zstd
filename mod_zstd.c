@@ -968,6 +968,30 @@ static apr_status_t compress_filter(ap_filter_t *f, apr_bucket_brigade *bb) {
     return APR_SUCCESS;
 }
 
+/* zstd.h declares parts of the API only for the version it ships with, so
+ * the libzstd loaded must be the major.minor the module was built against.
+ * This runs before any directive is read. A static build always passes.
+ */
+static int zstd_pre_config(apr_pool_t *pconf, apr_pool_t *plog,
+                           apr_pool_t *ptemp) {
+
+    unsigned loaded = ZSTD_versionNumber();
+
+    (void)pconf;
+    (void)ptemp;
+
+    if (loaded / 100 != ZSTD_VERSION_NUMBER / 100) {
+        ap_log_perror(APLOG_MARK, APLOG_STARTUP | APLOG_EMERG, 0, plog,
+                      APLOGNO(30321) "mod_zstd was built with libzstd "
+                      ZSTD_VERSION_STRING " and cannot use the loaded "
+                      "libzstd %u.%u.%u, rebuild the module",
+                      loaded / 10000, loaded / 100 % 100, loaded % 100);
+        return DONE;
+    }
+
+    return OK;
+}
+
 static apr_status_t zstd_post_config(
         apr_pool_t *p, 
         apr_pool_t *plog,
@@ -997,6 +1021,7 @@ static void register_hooks(apr_pool_t *p) {
 
     ap_register_output_filter("ZSTD_COMPRESS", compress_filter, NULL,
                               AP_FTYPE_CONTENT_SET);
+    ap_hook_pre_config(zstd_pre_config, NULL, NULL, APR_HOOK_MIDDLE);
     ap_hook_post_config(zstd_post_config, NULL, NULL, APR_HOOK_LAST);
 }
 
